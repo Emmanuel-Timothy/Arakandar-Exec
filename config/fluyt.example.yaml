@@ -72,3 +72,14 @@ monitoring:
   position_price_stale_s_by_class: {fx: 10, crypto: 10}
   sink_timeout_s: 10
   sink_retries: 3
+
+# Binance spot. Testnet (testnet.binance.vision) unless mode: live + live_confirmed: true.
+# Keys from env only: BINANCE_TESTNET_API_KEY/_SECRET (paper), BINANCE_API_KEY/_SECRET (live).
+binance:
+  recv_window_ms: 3000      # small: bounds how long a timed-out order can still appear
+  not_found_grace_s: 1      # clock-skew margin before "Binance has no record" is believed
+  reconcile_max_wait_s: 1   # per get_order call; executor retries add more
+  http_timeout_s: 4         # must be < executor.broker_timeout_s
+  connect_timeout_s: 2
+  rate_limit_headroom: 0.8  # refuse requests above 80% of Binance's weight/order limits
+  startup_retries: 3

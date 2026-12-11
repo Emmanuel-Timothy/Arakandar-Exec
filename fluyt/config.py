@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fluyt.brokers.binance.config import BinanceConfig
 from fluyt.execution.config import ExecutorConfig
 from fluyt.feeds.config import FeedsConfig
 from fluyt.instruments import Instrument
@@ -83,12 +84,15 @@ class AppConfig(_Strict):
     base_currency: str = Field(default="USD", min_length=1)  # every price/notional the gate sees
     instruments: dict[str, Instrument] = {}  # internal symbol -> venue listing (feeds, adapters)
     feeds: FeedsConfig = FeedsConfig()
+    binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
     monitoring: MonitoringConfig = MonitoringConfig()
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":
         if self.mode is TradingMode.LIVE and not self.live_confirmed:
             raise ValueError("mode: live requires live_confirmed: true")
+        if self.binance and self.binance.http_timeout_s >= self.executor.broker_timeout_s:
+            raise ValueError("binance.http_timeout_s must be < executor.broker_timeout_s")
         return self
 
     @model_validator(mode="after")
