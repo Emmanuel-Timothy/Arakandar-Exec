@@ -293,8 +293,56 @@ def test_limit_order_is_ioc_and_price_rounds_passive() -> None:
         await b.submit_order(order(clock, otype=OrderType.LIMIT, limit="100.019"))
         await b.submit_order(order(clock, side=Side.SELL, otype=OrderType.LIMIT, limit="100.011"))
         buy, sell = (fake.params(r) for r in fake.sent("/api/v3/order", "POST"))
-        assert buy["timeInForce"] == "IOC" and buy["type"] == "LIMIT" and buy["price"] == "100.01"
-        assert sell["price"] == "100.02"
+        # limits are in base ccy (USD); USDT is worth 0.999 USD, so 100.019 USD = 100.1191 USDT
+        assert buy["timeInForce"] == "IOC" and buy["type"] == "LIMIT" and buy["price"] == "100.11"
+        assert sell["price"] == "100.12"  # 100.011 / 0.999 = 100.1111, rounded up (passive)
+        await b.close()
+    run(go())
+
+
+def test_limit_price_converted_to_quote_ccy_at_current_rate() -> None:
+    async def go() -> None:
+        b, fake, clock, rates = await started()
+        rates.r["USDT"] = Decimal("1.01")  # USDT above peg: fewer USDT per USD
+        await b.submit_order(order(clock, otype=OrderType.LIMIT, limit="101"))
+        rates.r["USDT"] = Decimal("1")
+        await b.submit_order(order(clock, otype=OrderType.LIMIT, limit="101"))
+        p1, p2 = (fake.params(r)["price"] for r in fake.sent("/api/v3/order", "POST"))
+        assert (p1, p2) == ("100", "101")
+        await b.close()
+    run(go())
+
+
+@pytest.mark.parametrize("rate", [None, Decimal("0"), Decimal("-1"), Decimal("NaN")])
+def test_limit_order_without_fx_rate_is_rejected_unsent(rate: Decimal | None) -> None:
+    async def go() -> None:
+        b, fake, clock, rates = await started()
+        if rate is None:
+            del rates.r["USDT"]
+        else:
+            rates.r["USDT"] = rate
+        o = order(clock, otype=OrderType.LIMIT, limit="100")
+        with pytest.raises(BrokerError, match="rate") as e:
+            await b.submit_order(o)
+        assert not isinstance(e.value, TransientBrokerError)  # executor releases the reservation
+        assert not fake.sent("/api/v3/order")
+        await b.close()
+    run(go())
+
+
+def test_limit_reject_for_fx_releases_reservation_in_executor(tmp_path: Path) -> None:
+    async def go() -> None:
+        b, fake, clock, rates = await started()
+        del rates.r["USDT"]
+        h = _exec_harness(tmp_path, b, clock)
+
+        async def body(h: Harness) -> None:
+            o = Order("fxrej1", "BTCUSD", AssetClass.CRYPTO, Side.BUY, Decimal("0.5"),
+                      OrderType.LIMIT, Decimal("100"), "s", h.clock(), h.clock())
+            rep = await h.ex.submit(o)
+            assert rep.status is ExecStatus.REJECTED and len(h.gate.released) == 1
+            assert not h.kill.is_tripped and not fake.sent("/api/v3/order")
+        await h.run(body)
         await b.close()
     run(go())
 
