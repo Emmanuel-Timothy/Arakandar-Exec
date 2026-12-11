@@ -34,3 +34,15 @@ executor:
   flatten_on_kill: false   # flatten when the kill switch trips (needs risk.kill_switch_allows_reducing)
   kill_poll_s: 0.1
   log_path: logs/executor.jsonl
+
+monitoring:
+  sinks: [log, telegram]   # log always on; telegram needs FLUYT_TELEGRAM_BOT_TOKEN + FLUYT_TELEGRAM_CHAT_ID in env
+  telegram_min_severity: warning   # info | warning | critical
+  poll_s: 1                # kill switch / daily loss / position price checks
+  renotify_s: 900          # repeat unresolved alerts every 15 min
+  feed_stale_s: 10         # watchdog: feed with no message for this long -> critical
+  feed_stale_s_by_feed: {}
+  position_price_stale_s: 30   # held position with no fresh price -> critical
+  position_price_stale_s_by_class: {fx: 10, crypto: 10}
+  sink_timeout_s: 10
+  sink_retries: 3
