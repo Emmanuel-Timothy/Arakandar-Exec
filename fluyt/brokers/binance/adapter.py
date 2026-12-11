@@ -244,7 +244,7 @@ class BinanceBroker:
             raise BrokerError(f"client_order_id {cid!r} invalid for Binance (1-36 of [.A-Za-z0-9:/_-])")
         if cid in self._sent:
             raise BrokerError("client_order_id already sent; Binance does not dedupe closed orders")
-        params = self._order_params(order, inst.venue_symbol)
+        params = self._order_params(order, inst)
         self._sent[cid] = (order, 0.0)
         try:
             data = await self._send("POST", "/api/v3/order", params, signed=True, weight=1,
@@ -304,7 +304,8 @@ class BinanceBroker:
             raise TransientBrokerError(f"cancel_all failed for {len(errors)} symbol(s): {errors[0]}")
 
     # ---- order building / parsing -----------------------------------------------------
-    def _order_params(self, o: Order, vs: str) -> dict[str, str]:
+    def _order_params(self, o: Order, inst: Instrument) -> dict[str, str]:
+        vs = inst.venue_symbol
         r = self._rules[vs]
         if r.status != "TRADING":
             raise BrokerError(f"{vs} status {r.status}")
@@ -323,8 +324,13 @@ class BinanceBroker:
             return p
         if o.limit_price is None or not o.limit_price.is_finite() or o.limit_price <= 0:
             raise BrokerError("limit order needs a positive limit_price")
+        # Order.limit_price is in account base currency (e.g. USD); Binance wants the quote
+        # currency (e.g. USDT). No trustworthy rate -> definitive reject, nothing is sent.
+        rate = self._to_base(inst.quote_ccy, Decimal(1))
+        if rate is None or not rate.is_finite() or rate <= 0:
+            raise BrokerError(f"no {inst.quote_ccy}->base rate to convert limit price; not sent")
         # Round toward the passive side: never a worse price than the strategy asked for.
-        px = _round(o.limit_price, r.tick, ROUND_FLOOR if o.side is Side.BUY else ROUND_CEILING)
+        px = _round(o.limit_price / rate, r.tick, ROUND_FLOOR if o.side is Side.BUY else ROUND_CEILING)
         if px <= 0 or (r.min_price > 0 and px < r.min_price) or (r.max_price > 0 and px > r.max_price):
             raise BrokerError(f"limit price {px} outside Binance range for {vs}")
         if r.min_notional > 0 and px * qty < r.min_notional:
