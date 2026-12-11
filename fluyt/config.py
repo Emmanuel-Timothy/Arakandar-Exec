@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fluyt.backtest.config import BacktestConfig
 from fluyt.brokers.binance.config import BinanceConfig
 from fluyt.execution.config import ExecutorConfig
 from fluyt.feeds.config import FeedsConfig
@@ -86,6 +87,7 @@ class AppConfig(_Strict):
     feeds: FeedsConfig = FeedsConfig()
     binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
     monitoring: MonitoringConfig = MonitoringConfig()
+    backtest: BacktestConfig = BacktestConfig()  # simulation only; never read by live code
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":
