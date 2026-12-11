@@ -1,0 +1,7 @@
+config/fluyt.yaml
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+.env

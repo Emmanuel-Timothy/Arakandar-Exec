@@ -1,0 +1,25 @@
+# Copy to config/fluyt.yaml. No secrets here: broker keys come from env / secrets manager.
+mode: paper            # paper (default) | live
+live_confirmed: false  # live requires mode: live AND live_confirmed: true
+
+risk:
+  # All notionals in account base currency.
+  max_position_notional_per_asset: {stock: 10000, fx: 20000, crypto: 5000, commodity: 10000}
+  max_position_notional_per_class: {stock: 40000, fx: 50000, crypto: 15000, commodity: 25000}
+  max_total_exposure: 100000
+  max_order_notional: 5000
+  max_daily_loss: 1000
+  flatten_on_daily_loss: true
+  max_tick_age_s: 5
+  max_tick_age_s_by_class: {fx: 2, crypto: 2}
+  max_clock_skew_s: 2
+  duplicate_window_s: 2
+  max_orders_per_minute: 60
+  max_price_deviation_pct: 5
+  kill_switch_file: /tmp/fluyt.KILL   # touch this file to halt all trading
+  kill_switch_allows_reducing: false  # true lets flatten orders through while killed
+  symbols:
+    AAPL: {asset_class: stock}
+    EURUSD: {asset_class: fx}
+    BTCUSD: {asset_class: crypto, max_position_notional: 3000}
+    XAUUSD: {asset_class: commodity}
