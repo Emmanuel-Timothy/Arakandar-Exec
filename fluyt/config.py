@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fluyt.brokers.binance.config import BinanceConfig
 from fluyt.execution.config import ExecutorConfig
 from fluyt.models import AssetClass, TradingMode
 
@@ -77,11 +78,14 @@ class AppConfig(_Strict):
     live_confirmed: bool = False
     risk: RiskConfig
     executor: ExecutorConfig = ExecutorConfig()
+    binance: BinanceConfig | None = None
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":
         if self.mode is TradingMode.LIVE and not self.live_confirmed:
             raise ValueError("mode: live requires live_confirmed: true")
+        if self.binance and self.binance.http_timeout_s >= self.executor.broker_timeout_s:
+            raise ValueError("binance.http_timeout_s must be < executor.broker_timeout_s")
         return self
 
     @property
