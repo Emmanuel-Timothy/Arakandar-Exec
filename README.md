@@ -1,6 +1,56 @@
 # Arakandar-Exec
 Current State: ARAKANDAR Exec 1: Fluyt
 
+## Running Fluyt (`python -m fluyt`)
+
+One process runs everything: feeds, risk gate, monitoring, broker adapter and the single executor.
+Paper is the default. There is no strategy yet; the only order source is the clearly labelled
+manual test order, which goes through the executor queue like any other order.
+
+```bash
+pip install -e '.[dev]'
+cp config/fluyt.example.yaml config/fluyt.yaml        # then edit; no secrets in this file
+python -m fluyt check                                 # config + env check, no network
+python -m fluyt run                                   # sim broker: simulated fills at live prices
+python -m fluyt run --broker binance                  # Binance SPOT TESTNET (paper config)
+python -m fluyt run --broker binance --test-order BTCUSD:buy:0.0001 --round-trip --exit-after-test
+python -m fluyt kill "reason"                         # from another terminal: halt all trading
+```
+
+Environment variables (never put these in the config file; they are never logged):
+
+| Variable | When |
+|---|---|
+| `BINANCE_TESTNET_API_KEY`, `BINANCE_TESTNET_API_SECRET` | `--broker binance` with a paper config (keys from testnet.binance.vision) |
+| `BINANCE_API_KEY`, `BINANCE_API_SECRET` | live only |
+| `FLUYT_TELEGRAM_BOT_TOKEN`, `FLUYT_TELEGRAM_CHAT_ID` | when `monitoring.sinks` includes `telegram` (remove it to run without) |
+| `FLUYT_CONFIG` | optional config path (default `config/fluyt.yaml`, or `--config`) |
+| `FLUYT_MODE=paper` | optional: forces paper whatever the file says |
+| `FLUYT_LOG_LEVEL` | optional, default `INFO` |
+
+Brokers: `--broker sim` (default) fills in-process at the feed price, so nothing leaves the
+machine. `--broker binance` talks to the Binance testnet unless the config is live.
+
+Safety rails in the entry point:
+- Refuses to start without `risk.kill_switch_file`, so `python -m fluyt kill` (or `touch` on that
+  file) always reaches a running process. The executor polls it every `executor.kill_poll_s`,
+  rejects every new order and calls `cancel_all`. Delete the file and restart to resume.
+- A live config (`mode: live` + `live_confirmed: true`) also needs `--broker binance --confirm-live`.
+- Manual test orders: refused in live mode; LIMIT IOC at mark +/- `--slippage-pct` (default 0.5,
+  max 2); notional capped by `--max-notional` (default 25 base currency) on top of every risk-gate
+  limit; sent only once a fresh price is in the book (`--price-timeout`, default 30s).
+  `--round-trip` sells back what was bought. Binance rejects orders below its minimum notional (a few USDT); that reject is clean (nothing placed).
+- Ctrl-C / SIGTERM: stop accepting orders, finish the one in flight, `cancel_all` at the broker,
+  stop feeds, flush alerts and the JSONL log (`executor.log_path`). If the executor task dies, the
+  kill switch trips and the process shuts down.
+
+Exit codes: 0 ok, 1 runtime error, 2 refused to start (config/env/safety), 3 test order not filled.
+
+Testnet notes: the default `feeds.fx.USDT` rate comes from the `USDCUSDT` testnet book. If the
+testnet doesn't list that pair, prices stay unpublished and every order is rejected as stale (fail
+closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead. The risk gate starts flat
+each run: it does not read existing testnet balances.
+
 ## Executor (`fluyt/execution`)
 
 The only code path that places orders.

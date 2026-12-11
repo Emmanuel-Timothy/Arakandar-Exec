@@ -202,6 +202,16 @@ def test_feed_watchdog_from_health():
     run(t)
 
 
+def test_feed_watchdog_startup_grace():
+    async def t(h: H):
+        h.mon._started_at = h.clock()  # as Monitor.start() sets it
+        h.health = {"binance": {"last_msg_ts": None, "connected": False}}
+        assert await h.step() == []  # just started: no message yet is not an outage
+        h.clock.t += h.cfg.feed_stale_s + 1
+        assert await h.step() == ["Feed binance has gone quiet"]
+    run(t)
+
+
 def test_broken_check_and_drops_are_reported_not_raised():
     async def t(h: H):
         def boom():

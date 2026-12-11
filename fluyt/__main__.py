@@ -1,0 +1,220 @@
+"""Fluyt entry point.
+
+  python -m fluyt check [--broker sim|binance]       validate config + env, no network
+  python -m fluyt run   [--broker sim|binance] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
+  python -m fluyt kill  [reason]                     halt all trading (touches the kill file)
+
+Paper is the default. --broker binance uses the Binance TESTNET unless the config is live, and a
+live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
+
+from fluyt.brokers.binance.adapter import ENV_LIVE, ENV_TESTNET
+from fluyt.config import AppConfig, load_config
+from fluyt.execution import ExecStatus
+from fluyt.manual import (
+    DEFAULT_MAX_NOTIONAL, DEFAULT_SLIPPAGE_PCT, ManualOrderError, ManualOrderSpec, place_test_order,
+)
+from fluyt.runtime import BrokerKind, Runtime, StartupError, preflight
+
+log = logging.getLogger("fluyt")
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_TEST_FAILED = 0, 1, 2, 3
+
+
+def _setup_logging(level: str) -> None:
+    logging.basicConfig(level=level.upper(), stream=sys.stderr,
+                        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s")
+    # httpx logs full request URLs (signed query strings) at INFO: keep them out of the logs.
+    for noisy in ("httpx", "httpcore", "websockets"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def _decimal(s: str) -> Decimal:
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f"not a number: {s!r}") from None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python -m fluyt", description="Fluyt trading runtime")
+    p.add_argument("--config", help="config file (default: $FLUYT_CONFIG or config/fluyt.yaml)")
+    p.add_argument("--log-level", default=os.environ.get("FLUYT_LOG_LEVEL", "INFO"))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def broker_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--broker", type=BrokerKind, choices=list(BrokerKind), default=BrokerKind.SIM,
+                        help="sim: simulated fills (default). binance: Binance testnet "
+                             "(mainnet only with a live config + --confirm-live)")
+        sp.add_argument("--confirm-live", action="store_true",
+                        help="required, on top of the config flags, to start with a LIVE config")
+
+    c = sub.add_parser("check", help="validate config and env vars; no network")
+    broker_args(c)
+
+    r = sub.add_parser("run", help="start feeds, risk gate, monitoring, broker and executor")
+    broker_args(r)
+    r.add_argument("--test-order", metavar="SYMBOL:SIDE:QTY",
+                   help="MANUAL TEST: once the price is fresh, submit one tiny LIMIT IOC order "
+                        "through the executor (paper/testnet only), e.g. BTCUSD:buy:0.0002")
+    r.add_argument("--round-trip", action="store_true",
+                   help="after the test order fills, submit the opposite side to close it")
+    r.add_argument("--max-notional", type=_decimal, default=DEFAULT_MAX_NOTIONAL,
+                   help=f"test order notional cap in base currency (default {DEFAULT_MAX_NOTIONAL})")
+    r.add_argument("--slippage-pct", type=_decimal, default=DEFAULT_SLIPPAGE_PCT,
+                   help=f"test order limit vs mark, percent (default {DEFAULT_SLIPPAGE_PCT}, max 2)")
+    r.add_argument("--price-timeout", type=float, default=30.0,
+                   help="seconds to wait for a fresh price before the test order (default 30)")
+    r.add_argument("--exit-after-test", action="store_true",
+                   help="shut down after the test order instead of running until Ctrl-C")
+
+    k = sub.add_parser("kill", help="halt all trading now: creates risk.kill_switch_file")
+    k.add_argument("reason", nargs="*", help="written into the kill file")
+    return p
+
+
+# ---- commands ----------------------------------------------------------------------------
+def cmd_kill(app: AppConfig, reason: str) -> int:
+    f = app.risk.kill_switch_file
+    if f is None:
+        print("risk.kill_switch_file is not set in the config; cannot signal a running Fluyt.",
+              file=sys.stderr)
+        return EXIT_REFUSED
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {reason or 'manual kill'}\n")
+    print(f"KILL SWITCH SET: {f}\nRunning Fluyt halts within executor.kill_poll_s "
+          f"({app.executor.kill_poll_s}s). Delete the file and restart to resume.")
+    return EXIT_OK
+
+
+def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
+              env: Mapping[str, str]) -> int:
+    preflight(app, broker, confirm_live=confirm_live)
+    missing: list[str] = []
+    if broker is BrokerKind.BINANCE:
+        missing += [n for n in (ENV_LIVE if app.is_live else ENV_TESTNET) if not env.get(n)]
+    if "telegram" in app.monitoring.sinks:
+        missing += [n for n in ("FLUYT_TELEGRAM_BOT_TOKEN", "FLUYT_TELEGRAM_CHAT_ID") if not env.get(n)]
+    print(f"mode: {'LIVE' if app.is_live else 'PAPER'}   broker: {broker.value}"
+          f"{' (testnet)' if broker is BrokerKind.BINANCE and not app.is_live else ''}")
+    print(f"instruments: {', '.join(sorted(app.instruments)) or '(none)'}")
+    print(f"kill switch file: {app.risk.kill_switch_file}")
+    print(f"executor log: {app.executor.log_path}")
+    if missing:
+        print("missing env vars: " + ", ".join(missing), file=sys.stderr)
+        return EXIT_REFUSED
+    print("OK")
+    return EXIT_OK
+
+
+async def run(app: AppConfig, args: argparse.Namespace, env: Mapping[str, str] | None = None,
+              runtime: Runtime | None = None) -> int:
+    spec = ManualOrderSpec.parse(args.test_order) if args.test_order else None
+    if spec is not None and app.is_live:
+        raise ManualOrderError("manual test orders are disabled in live mode")
+    rt = runtime or Runtime(app, args.broker, env=env, confirm_live=args.confirm_live)
+    log.warning("Fluyt starting: mode=%s broker=%s venue=%s", rt.mode, args.broker.value, rt.venue)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, stop.set)
+    code = EXIT_OK
+    try:
+        await rt.start()
+        log.warning("Fluyt running. Kill switch: python -m fluyt kill  (or touch %s). Ctrl-C to stop.",
+                    app.risk.kill_switch_file)
+        waits: set[asyncio.Future[object]] = {asyncio.ensure_future(stop.wait())}
+        assert rt.executor_task is not None
+        waits.add(rt.executor_task)  # type: ignore[arg-type]
+        test: asyncio.Task[int] | None = None
+        if spec is not None:
+            test = asyncio.create_task(_test_order(rt, spec, args), name="fluyt-test-order")
+            waits.add(test)  # type: ignore[arg-type]
+        # Strategy runners (backtested first) plug in here later, submitting via rt.executor.
+        while True:
+            done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            if stop.is_set():
+                break
+            if rt.executor_task in done:
+                exc = rt.executor_task.exception()
+                log.critical("executor stopped unexpectedly: %r", exc)
+                rt.kill.trip(f"executor task ended: {exc!r}")
+                code = EXIT_ERROR
+                break
+            if test is not None and test in done:
+                waits.discard(test)  # type: ignore[arg-type]
+                code = test.result()
+                if args.exit_after_test:
+                    break
+                test = None
+        for w in waits:
+            if w is not rt.executor_task:
+                w.cancel()
+    finally:
+        await rt.shutdown("signal" if stop.is_set() else "exit")
+    if rt.kill.is_tripped:
+        log.critical("kill switch is TRIPPED: %s", rt.kill.reason)
+    return code
+
+
+async def _test_order(rt: Runtime, spec: ManualOrderSpec, args: argparse.Namespace) -> int:
+    log.warning("MANUAL TEST ORDER: waiting up to %.0fs for a fresh %s price",
+                args.price_timeout, spec.symbol)
+    if not await rt.wait_for_price(spec.symbol, args.price_timeout):
+        log.error("MANUAL TEST ORDER not sent: no fresh %s price (check feed / FX rate)", spec.symbol)
+        return EXIT_TEST_FAILED
+    try:
+        reports = await place_test_order(rt.app, rt.executor, rt.feeds.book, spec,
+                                         round_trip=args.round_trip,
+                                         max_notional=args.max_notional,
+                                         slippage_pct=args.slippage_pct)
+    except ManualOrderError as e:
+        log.error("MANUAL TEST ORDER refused: %s", e)
+        return EXIT_TEST_FAILED
+    for r in reports:
+        o, f = r.order, r.fill
+        fill = f" filled {f.qty} @ {f.price} fee {f.fee}" if f else ""
+        log.warning("MANUAL TEST ORDER %s %s %s %s limit=%s -> %s %s%s", o.client_order_id,
+                    o.side.value, o.qty, o.symbol, o.limit_price, r.status.value, r.reason, fill)
+    log.warning("position after test: %s", rt.gate.positions.get(spec.symbol))
+    return EXIT_OK if all(r.status is ExecStatus.FILLED for r in reports) else EXIT_TEST_FAILED
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    _setup_logging(args.log_level)
+    try:
+        app = load_config(args.config)
+    except Exception as e:  # noqa: BLE001 - config errors: message only, refuse to start
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    try:
+        if args.cmd == "kill":
+            return cmd_kill(app, " ".join(args.reason))
+        if args.cmd == "check":
+            return cmd_check(app, args.broker, args.confirm_live, os.environ)
+        return asyncio.run(run(app, args))
+    except (StartupError, ManualOrderError) as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    except KeyboardInterrupt:
+        return EXIT_OK
+    except Exception as e:  # noqa: BLE001 - e.g. broker startup failed; shutdown already ran
+        log.critical("Fluyt stopped on error: %r", e)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())
