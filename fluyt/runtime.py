@@ -26,7 +26,7 @@ from fluyt.execution import Broker, OrderExecutor, PaperBroker
 from fluyt.execution.broker import call_with_retry
 from fluyt.feeds import FeedManager
 from fluyt.feeds.events import FeedEvent
-from fluyt.monitoring import AlertSink, AlertingLogSink, Monitor, build_monitoring
+from fluyt.monitoring import AlertSink, Monitor, build_monitoring
 from fluyt.risk import KillSwitch, RiskGate
 
 log = logging.getLogger("fluyt.runtime")
