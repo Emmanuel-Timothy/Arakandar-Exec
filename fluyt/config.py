@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fluyt.brokers.binance.config import BinanceConfig
 from fluyt.execution.config import ExecutorConfig
+from fluyt.feeds.config import FeedsConfig
+from fluyt.instruments import Instrument
 from fluyt.models import AssetClass, TradingMode
 from fluyt.monitoring.config import MonitoringConfig
 
@@ -79,7 +81,10 @@ class AppConfig(_Strict):
     live_confirmed: bool = False
     risk: RiskConfig
     executor: ExecutorConfig = ExecutorConfig()
-    binance: BinanceConfig | None = None
+    base_currency: str = Field(default="USD", min_length=1)  # every price/notional the gate sees
+    instruments: dict[str, Instrument] = {}  # internal symbol -> venue listing (feeds, adapters)
+    feeds: FeedsConfig = FeedsConfig()
+    binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
     monitoring: MonitoringConfig = MonitoringConfig()
 
     @model_validator(mode="after")
@@ -88,6 +93,17 @@ class AppConfig(_Strict):
             raise ValueError("mode: live requires live_confirmed: true")
         if self.binance and self.binance.http_timeout_s >= self.executor.broker_timeout_s:
             raise ValueError("binance.http_timeout_s must be < executor.broker_timeout_s")
+        return self
+
+    @model_validator(mode="after")
+    def _instruments(self) -> "AppConfig":
+        unknown = sorted(set(self.instruments) - set(self.risk.symbols))
+        if unknown:
+            raise ValueError(f"instruments not in risk.symbols: {unknown}")
+        no_fx = sorted({i.quote_ccy for i in self.instruments.values()
+                        if i.quote_ccy != self.base_currency and i.quote_ccy not in self.feeds.fx})
+        if no_fx:
+            raise ValueError(f"no feeds.fx rate to {self.base_currency} for quote currencies: {no_fx}")
         return self
 
     @property

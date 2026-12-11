@@ -17,7 +17,7 @@ from fluyt.brokers.binance import (
     MAINNET_URL, TESTNET_URL, BinanceApiError, BinanceBroker, BinanceConfig,
     BinanceOrderClosedUnfilled, BinanceUnknownStatus,
 )
-from fluyt.config import AppConfig
+from fluyt.config import AppConfig, load_config
 from fluyt.execution import ExecStatus
 from fluyt.execution.broker import BrokerError, BrokerOrderNotFound, TransientBrokerError
 from fluyt.models import AssetClass, Order, OrderType, Side
@@ -201,6 +201,13 @@ def test_testnet_by_default_mainnet_only_when_live() -> None:
     live = BinanceBroker.from_config(app(live=True), INSTS, Rates(), env)
     assert (paper.base_url, paper.is_live) == (TESTNET_URL, False)
     assert (live.base_url, live.is_live) == (MAINNET_URL, True)
+
+
+def test_from_config_uses_shared_instruments_map() -> None:
+    a = load_config(Path(__file__).parents[2] / "config" / "fluyt.example.yaml", env={})
+    b = BinanceBroker.from_config(a, None, Rates(), {"BINANCE_TESTNET_API_KEY": "k",
+                                                     "BINANCE_TESTNET_API_SECRET": "s"})
+    assert b._inst["BTCUSD"].venue_symbol == "BTCUSDT"
 
 
 def test_keys_come_from_network_specific_env_vars() -> None:

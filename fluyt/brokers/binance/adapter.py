@@ -185,10 +185,14 @@ class BinanceBroker:
         return self._live
 
     @classmethod
-    def from_config(cls, app: AppConfig, instruments: Mapping[str, Instrument], to_base: ToBase,
-                    env: Mapping[str, str] | None = None, **kw: Any) -> BinanceBroker:
+    def from_config(cls, app: AppConfig, instruments: Mapping[str, Instrument] | None,
+                    to_base: ToBase, env: Mapping[str, str] | None = None,
+                    **kw: Any) -> BinanceBroker:
         """Mainnet only when app.is_live (mode: live + live_confirmed: true). Keys only from env,
-        with different variable names per network so a mainnet key is never used on testnet."""
+        with different variable names per network so a mainnet key is never used on testnet.
+        instruments=None uses app.instruments; to_base is normally FeedManager.fx.to_base."""
+        if instruments is None:
+            instruments = app.instruments
         if app.binance is None:
             raise RuntimeError("config has no `binance:` section")
         env = os.environ if env is None else env
