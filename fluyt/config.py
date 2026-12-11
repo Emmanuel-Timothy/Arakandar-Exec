@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from fluyt.brokers.binance.config import BinanceConfig
 from fluyt.execution.config import ExecutorConfig
 from fluyt.models import AssetClass, TradingMode
+from fluyt.monitoring.config import MonitoringConfig
 
 _Pos = Field(gt=0)
 
@@ -79,6 +80,7 @@ class AppConfig(_Strict):
     risk: RiskConfig
     executor: ExecutorConfig = ExecutorConfig()
     binance: BinanceConfig | None = None
+    monitoring: MonitoringConfig = MonitoringConfig()
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":

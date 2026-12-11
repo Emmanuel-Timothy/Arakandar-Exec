@@ -26,4 +26,25 @@ never resubmitted: the executor asks the broker for the order by `client_order_i
 can't tell, it trips the kill switch. Kill switch trips (flag, other thread, or sentinel file) cancel
 open broker orders; daily-loss halts flatten if `risk.flatten_on_daily_loss` is set.
 
+## Monitoring and alerts (`fluyt/monitoring`)
+
+Off the trading path: the executor's log sink and the feed manager only `put_nowait` events into a
+bounded queue; the monitor's own tasks poll kill switch, daily loss and held-position prices
+(read-only) and deliver alerts through per-sink queues with timeout + retry/backoff.
+
+```python
+from fluyt.monitoring import build_monitoring
+
+mon, sink = build_monitoring(app, gate, prices, feed_health=feeds.health)  # fails fast if a sink lacks env
+ex = OrderExecutor.from_config(app, gate, broker, prices, kill, sink)     # sink replaces LogSink
+feeds = FeedManager(..., on_event=mon.on_feed_event)
+sink.start(); mon.start()
+```
+
+Sinks: `log` (always on) and `telegram` (`FLUYT_TELEGRAM_BOT_TOKEN`, `FLUYT_TELEGRAM_CHAT_ID` from
+env; token is never logged). CRITICAL: kill switch, unknown broker state, daily loss limit, failed
+flatten, cancel_all failure, fill mismatch, stale price on a held position, silent feed, FX
+unavailable. WARNING: feed disconnects, stale symbols, broker unavailable. Unresolved alerts repeat
+every `renotify_s`; a RESOLVED message follows when they clear.
+
 Tests: `python -m pytest`.
