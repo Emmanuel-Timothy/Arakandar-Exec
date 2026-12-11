@@ -61,6 +61,7 @@ class Monitor:
         self.dropped_events = 0
         self._reported_drops = 0
         self._tasks: list[asyncio.Task[None]] = []
+        self._started_at: float | None = None  # feed watchdog grace: no message yet != dead yet
 
     # ---- producers: sync, O(1), never raise -----------------------------------------------
     def on_executor_event(self, event: str, data: dict[str, Any]) -> None:
@@ -78,6 +79,8 @@ class Monitor:
 
     # ---- lifecycle ---------------------------------------------------------------------------
     def start(self) -> None:
+        if self._started_at is None:
+            self._started_at = self._clock()
         self.alerts.start()
         if not self._tasks:
             self._tasks = [asyncio.create_task(self._consume(), name="fluyt-monitor-events"),
@@ -247,8 +250,13 @@ class Monitor:
             limit = cfg.feed_stale_s_by_feed.get(name, cfg.feed_stale_s)
             last = _get(h, "last_msg_ts")
             age = None if last is None else now - float(last)
-            dead = age is None or age > limit
-            msg = "no message received yet" if age is None else f"last message {age:.0f}s ago"
+            if age is None:  # never had a message: dead once the limit has passed since start
+                up = None if self._started_at is None else now - self._started_at
+                dead = up is None or up > limit
+                msg = "no message received yet"
+            else:
+                dead = age > limit
+                msg = f"last message {age:.0f}s ago"
             self.alerts.set_condition(f"feed_watchdog:{name}", dead, Alert(
                 "", C, f"Feed {name} has gone quiet",
                 f"{msg} (limit {limit:.0f}s), connected={_get(h, 'connected')}"), "messages flowing")
