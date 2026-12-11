@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fluyt.execution.config import ExecutorConfig
 from fluyt.models import AssetClass, TradingMode
 
 _Pos = Field(gt=0)
@@ -75,6 +76,7 @@ class AppConfig(_Strict):
     mode: TradingMode = TradingMode.PAPER
     live_confirmed: bool = False
     risk: RiskConfig
+    executor: ExecutorConfig = ExecutorConfig()
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":

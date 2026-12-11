@@ -23,3 +23,14 @@ risk:
     EURUSD: {asset_class: fx}
     BTCUSD: {asset_class: crypto, max_position_notional: 3000}
     XAUUSD: {asset_class: commodity}
+
+executor:
+  queue_maxsize: 1000      # orders waiting beyond this are rejected, never blocked
+  max_quote_age_s: 5       # reject if the latest quote used as mark price is older
+  broker_timeout_s: 5      # per broker call attempt
+  broker_retries: 3        # only for errors where the order was definitely NOT accepted
+  backoff_base_s: 0.25
+  backoff_max_s: 5
+  flatten_on_kill: false   # flatten when the kill switch trips (needs risk.kill_switch_allows_reducing)
+  kill_poll_s: 0.1
+  log_path: logs/executor.jsonl
