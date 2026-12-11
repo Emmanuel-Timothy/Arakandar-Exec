@@ -1,0 +1,81 @@
+"""Shared order-path types used by strategy, executor and risk gate.
+
+Quantities and prices are Decimal. Timestamps are float epoch seconds (UTC).
+Prices handed to the risk gate are per unit in the ACCOUNT BASE CURRENCY:
+convert FX-quoted instruments before handing them over.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import StrEnum
+
+
+class Side(StrEnum):
+    BUY = "buy"
+    SELL = "sell"
+
+    @property
+    def sign(self) -> int:
+        return 1 if self is Side.BUY else -1
+
+
+class AssetClass(StrEnum):
+    STOCK = "stock"
+    FX = "fx"
+    CRYPTO = "crypto"
+    COMMODITY = "commodity"
+
+
+class OrderType(StrEnum):
+    MARKET = "market"
+    LIMIT = "limit"
+
+
+class TradingMode(StrEnum):
+    PAPER = "paper"
+    LIVE = "live"
+
+
+@dataclass(frozen=True, slots=True)
+class Order:
+    client_order_id: str
+    symbol: str
+    asset_class: AssetClass
+    side: Side
+    qty: Decimal  # > 0
+    order_type: OrderType
+    limit_price: Decimal | None
+    strategy_id: str
+    tick_ts: float  # epoch secs of the market tick the signal used
+    created_ts: float
+
+
+@dataclass(frozen=True, slots=True)
+class Fill:
+    client_order_id: str
+    symbol: str
+    asset_class: AssetClass
+    side: Side
+    qty: Decimal
+    price: Decimal
+    fee: Decimal
+    ts: float
+
+
+@dataclass(slots=True)
+class Position:
+    symbol: str
+    asset_class: AssetClass
+    qty: Decimal = Decimal(0)  # signed: + long, - short
+    avg_price: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True, slots=True)
+class RiskDecision:
+    approved: bool
+    reason: str = ""
+    code: str = ""  # machine-readable reject code, "" when approved
+
+    def __bool__(self) -> bool:
+        return self.approved

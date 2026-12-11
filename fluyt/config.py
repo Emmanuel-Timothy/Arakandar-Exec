@@ -1,0 +1,99 @@
+"""Fluyt configuration. Loaded from a YAML file; never contains secrets.
+
+Paper mode is the default. Live mode requires BOTH `mode: live` and `live_confirmed: true`.
+Path comes from the argument or FLUYT_CONFIG. FLUYT_MODE may force `paper` (never `live`).
+"""
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from fluyt.models import AssetClass, TradingMode
+
+_Pos = Field(gt=0)
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class SymbolLimit(_Strict):
+    asset_class: AssetClass
+    max_position_notional: Decimal | None = Field(default=None, gt=0)  # overrides class default
+
+
+class RiskConfig(_Strict):
+    # Per-asset (symbol) max |position| notional, by class default; symbols may override.
+    max_position_notional_per_asset: dict[AssetClass, Decimal]
+    # Max gross notional across all symbols of a class.
+    max_position_notional_per_class: dict[AssetClass, Decimal]
+    max_total_exposure: Decimal = _Pos
+    max_order_notional: Decimal = _Pos  # fat-finger cap on a single order
+    max_daily_loss: Decimal = _Pos  # positive number; halt when day PnL <= -max_daily_loss
+    flatten_on_daily_loss: bool = False
+    max_tick_age_s: float = Field(default=5.0, gt=0)
+    max_tick_age_s_by_class: dict[AssetClass, float] = {}
+    max_clock_skew_s: float = Field(default=2.0, ge=0)  # tick_ts may be at most this far in the future
+    duplicate_window_s: float = Field(default=2.0, ge=0)  # same symbol/side/qty/price within window
+    max_orders_per_minute: int = Field(default=60, gt=0)
+    max_price_deviation_pct: Decimal = Field(default=Decimal("5"), gt=0)  # limit vs mark
+    kill_switch_file: Path | None = None  # trading halts while this file exists
+    kill_switch_allows_reducing: bool = False
+    symbols: dict[str, SymbolLimit] = {}  # only listed symbols may trade
+
+    @model_validator(mode="after")
+    def _complete(self) -> "RiskConfig":
+        for name, d in (
+            ("max_position_notional_per_asset", self.max_position_notional_per_asset),
+            ("max_position_notional_per_class", self.max_position_notional_per_class),
+        ):
+            missing = [c.value for c in AssetClass if c not in d]
+            if missing:
+                raise ValueError(f"{name} missing classes: {missing}")
+            if any(v <= 0 for v in d.values()):
+                raise ValueError(f"{name} values must be > 0")
+        if any(v <= 0 for v in self.max_tick_age_s_by_class.values()):
+            raise ValueError("max_tick_age_s_by_class values must be > 0")
+        if not self.symbols:
+            raise ValueError("symbols: at least one tradable symbol required")
+        return self
+
+    def tick_age_limit(self, ac: AssetClass) -> float:
+        return self.max_tick_age_s_by_class.get(ac, self.max_tick_age_s)
+
+    def asset_limit(self, symbol: str) -> Decimal:
+        s = self.symbols[symbol]
+        return s.max_position_notional or self.max_position_notional_per_asset[s.asset_class]
+
+
+class AppConfig(_Strict):
+    mode: TradingMode = TradingMode.PAPER
+    live_confirmed: bool = False
+    risk: RiskConfig
+
+    @model_validator(mode="after")
+    def _live_guard(self) -> "AppConfig":
+        if self.mode is TradingMode.LIVE and not self.live_confirmed:
+            raise ValueError("mode: live requires live_confirmed: true")
+        return self
+
+    @property
+    def is_live(self) -> bool:
+        return self.mode is TradingMode.LIVE and self.live_confirmed
+
+
+def load_config(path: str | Path | None = None, env: dict[str, str] | None = None) -> AppConfig:
+    env = dict(os.environ) if env is None else env
+    p = Path(path or env.get("FLUYT_CONFIG", "config/fluyt.yaml"))
+    raw: dict[str, Any] = yaml.safe_load(p.read_text()) or {}
+    forced = env.get("FLUYT_MODE", "").strip().lower()
+    if forced == TradingMode.PAPER:
+        raw["mode"] = TradingMode.PAPER.value
+    elif forced:
+        raise ValueError("FLUYT_MODE may only force 'paper'; set live in the config file")
+    return AppConfig.model_validate(raw)
