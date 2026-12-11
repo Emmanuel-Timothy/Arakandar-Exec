@@ -119,3 +119,24 @@ def test_stop_is_clean_and_idempotent_start():
         assert m._tasks == []
 
     asyncio.run(body())
+
+
+def test_events_and_health_drive_monitoring():
+    """Contract with fluyt.monitoring: feed events and health() raise/clear alerts."""
+    from fluyt.monitoring import build_monitoring
+
+    clock = Clock()
+    app = app_config(stale_after_s=5)
+    gate = RiskGate(app.risk, KillSwitch(None))
+    holder: list = []
+    m = FeedManager(app, gate, lambda ev: holder[0].on_feed_event(ev), clock, connect=FakeConnect([]))
+    mon, _ = build_monitoring(app, gate, m.book, feed_health=m.health, sinks=[], clock=clock)
+    holder.append(mon)
+    m._started_at = T0
+    clock.t = T0 + 6
+    m.check_stale()
+    m.book.on_quote("binance", "BTCUSDT", D(100), D(100), clock.t)  # no USDT rate yet
+    mon.drain()
+    mon.check_all()
+    keys = set(mon.alerts.active_keys("feed"))
+    assert {"feed:binance:BTCUSD:stale", "feed:fx:fx", "feed_watchdog:binance"} <= keys

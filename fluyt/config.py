@@ -17,6 +17,7 @@ from fluyt.execution.config import ExecutorConfig
 from fluyt.feeds.config import FeedsConfig
 from fluyt.instruments import Instrument
 from fluyt.models import AssetClass, TradingMode
+from fluyt.monitoring.config import MonitoringConfig
 
 _Pos = Field(gt=0)
 
@@ -82,6 +83,7 @@ class AppConfig(_Strict):
     base_currency: str = Field(default="USD", min_length=1)  # every price/notional the gate sees
     instruments: dict[str, Instrument] = {}  # internal symbol -> venue listing (feeds, adapters)
     feeds: FeedsConfig = FeedsConfig()
+    monitoring: MonitoringConfig = MonitoringConfig()
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":
