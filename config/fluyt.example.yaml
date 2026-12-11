@@ -34,3 +34,30 @@ executor:
   flatten_on_kill: false   # flatten when the kill switch trips (needs risk.kill_switch_allows_reducing)
   kill_poll_s: 0.1
   log_path: logs/executor.jsonl
+
+base_currency: USD  # every price and notional the risk gate sees is in this currency
+
+# Internal symbol (risk.symbols key, Order.symbol) -> venue listing. Order.qty is in base_asset.
+instruments:
+  BTCUSD: {venue: binance, venue_symbol: BTCUSDT, base_asset: BTC, quote_ccy: USDT}
+
+feeds:
+  stale_after_s: 5         # symbol_stale event when no valid tick this long
+  silent_after_s: 15       # no message at all on a connection -> reconnect
+  watchdog_interval_s: 0.5
+  max_spread_pct: 2        # crossed or wider books are skipped
+  max_jump_pct: 10         # a bigger move vs last price needs jump_confirm_ticks in a row
+  jump_confirm_ticks: 3
+  subscriber_queue_size: 1000
+  reconnect: {backoff_base_s: 0.5, backoff_max_s: 30, jitter: 0.2, healthy_after_s: 60}
+  fx:
+    # USDT -> USD. Live: 1 / mid(USDCUSDT), i.e. assumes USDC = 1 USD; refused (prices stop, gate
+    # rejects as stale) if older than max_age_s or off expected_rate by more than max_deviation_pct.
+    USDT: {venue: binance, venue_symbol: USDCUSDT, invert: true, expected_rate: 1, max_deviation_pct: 1, max_age_s: 60}
+    # Explicit peg instead (no depeg protection): USDT: {fixed_rate: 1}
+  binance:
+    ws_url: wss://stream.testnet.binance.vision   # wss://data-stream.binance.vision for mainnet prices
+    open_timeout_s: 10
+    ping_interval_s: 20
+    ping_timeout_s: 20
+    max_conn_age_s: 82800  # Binance drops connections at 24h; reconnect before that
