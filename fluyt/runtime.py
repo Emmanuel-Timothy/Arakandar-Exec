@@ -16,6 +16,8 @@ Broker choice:
   sim     - PaperBroker: simulated fills at the live feed price. No keys, nothing leaves the box.
   binance - BinanceBroker: TESTNET unless the config is live (mode: live + live_confirmed: true).
   oanda   - OandaBroker: PRACTICE account unless the config is live.
+  mt5     - Mt5Broker: MetaTrader 5 DEMO account unless the config is live (Windows + running
+            terminal; the feed and the adapter share one terminal session).
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ from enum import StrEnum
 from typing import Any
 
 from fluyt.brokers.binance import BinanceBroker
+from fluyt.brokers.mt5 import Mt5Broker
 from fluyt.brokers.oanda import OandaBroker
 from fluyt.config import AppConfig
 from fluyt.execution import Broker, OrderExecutor, PaperBroker
@@ -50,12 +53,13 @@ class BrokerKind(StrEnum):
     SIM = "sim"
     BINANCE = "binance"
     OANDA = "oanda"
+    MT5 = "mt5"
 
 
 # Largest quote->base rate move the risk gate's base-leg P&L may ignore: a quote currency pegged
 # to the base (USDT ~ USD) is fine; a floating one (JPY) needs quote-currency P&L.
 PEG_MAX_DEVIATION_PCT = 2
-QUOTE_PNL_BROKERS = frozenset({"sim", "oanda"})  # brokers whose fills carry Fill.quote_price
+QUOTE_PNL_BROKERS = frozenset({"sim", "oanda", "mt5"})  # brokers whose fills carry Fill.quote_price
 
 
 def quote_pnl_symbols(app: AppConfig) -> list[str]:
@@ -89,7 +93,7 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
         raise StartupError("feeds.replay (replayed prices) is only allowed in paper mode with --broker sim")
     if app.is_live:
         if broker is BrokerKind.SIM:
-            raise StartupError("live config needs a real broker (--broker binance|oanda)")
+            raise StartupError("live config needs a real broker (--broker binance|oanda|mt5)")
         if not confirm_live:
             raise StartupError("config is LIVE (real money). Pass --confirm-live to start.")
     if broker is BrokerKind.BINANCE:
@@ -102,6 +106,11 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
             raise StartupError("--broker oanda needs an `oanda:` section in the config")
         if not any(i.venue == "oanda" for i in app.instruments.values()):
             raise StartupError("--broker oanda needs at least one instrument with venue: oanda")
+    if broker is BrokerKind.MT5:
+        if app.mt5 is None:
+            raise StartupError("--broker mt5 needs an `mt5:` section in the config")
+        if not any(i.venue == "mt5" for i in app.instruments.values()):
+            raise StartupError("--broker mt5 needs at least one instrument with venue: mt5")
     venues = {i.venue for i in app.instruments.values()}
     if broker is not BrokerKind.SIM and venues - {broker.value}:
         raise StartupError(f"--broker {broker.value} cannot trade instruments on {sorted(venues - {broker.value})}; "
@@ -111,6 +120,7 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
 def missing_env(app: AppConfig, broker: BrokerKind, env: Mapping[str, str]) -> list[str]:
     """Names (never values) of required env vars that are not set."""
     from fluyt.brokers.binance.adapter import ENV_LIVE, ENV_TESTNET
+    from fluyt.mt5 import env_names as mt5_env_names
     from fluyt.oanda import env_names as oanda_env_names
     need: list[str] = []
     if broker is BrokerKind.BINANCE:
@@ -118,6 +128,9 @@ def missing_env(app: AppConfig, broker: BrokerKind, env: Mapping[str, str]) -> l
     oanda_feed = app.feeds.replay is None and any(i.venue == "oanda" for i in app.instruments.values())
     if broker is BrokerKind.OANDA or oanda_feed:
         need += oanda_env_names(app.is_live)  # the OANDA price stream needs the token too
+    mt5_feed = app.feeds.replay is None and any(i.venue == "mt5" for i in app.instruments.values())
+    if broker is BrokerKind.MT5 or mt5_feed:
+        need += mt5_env_names(app.is_live)  # the feed logs into the terminal too
     return [n for n in dict.fromkeys(need) if not env.get(n, "").strip()]
 
 
@@ -131,6 +144,7 @@ class Runtime:
                  broker_kw: dict[str, Any] | None = None,
                  heartbeat_kw: dict[str, Any] | None = None,
                  news_fetch: Callable[..., Any] | None = None,
+                 mt5_module: Any = None,
                  clock: Callable[[], float] = time.time) -> None:
         preflight(app, broker, confirm_live=confirm_live)
         env = os.environ if env is None else env
@@ -166,8 +180,13 @@ class Runtime:
         # Feeds and monitoring need each other: the monitor reads feed health, feeds emit events
         # to the monitor. The forwarder is bound before any feed task starts.
         self.monitor: Monitor | None = None
-        self.feeds = FeedManager(app, self.gate, on_event=self._feed_event, clock=clock, env=env,
-                                 **({"connect": feed_connect} if feed_connect else {}))
+        try:
+            self.feeds = FeedManager(app, self.gate, on_event=self._feed_event, clock=clock, env=env,
+                                     mt5_module=mt5_module,
+                                     **({"connect": feed_connect} if feed_connect else {}))
+        except RuntimeError as e:  # e.g. missing MT5 credentials: names only, never values
+            self.journal.close()
+            raise StartupError(str(e)) from None
         try:
             self.monitor, self.sink = build_monitoring(
                 app, self.gate, self.feeds.book, feed_health=self.feeds.health, env=env,
@@ -194,6 +213,11 @@ class Runtime:
         if self.broker_kind is BrokerKind.SIM:
             return PaperBroker(self.feeds.book)
         try:
+            if self.broker_kind is BrokerKind.MT5:
+                if self.feeds.mt5_session is None:
+                    raise RuntimeError("--broker mt5 needs MT5 instruments (no MT5 session)")
+                return Mt5Broker.from_config(self.app, None, self.feeds.fx.to_base,
+                                             self.feeds.mt5_session, emit=self.sink.emit, **kw)
             if self.broker_kind is BrokerKind.OANDA:
                 return OandaBroker.from_config(self.app, None, self.feeds.fx.to_base, env=env,
                                                emit=self.sink.emit, **kw)

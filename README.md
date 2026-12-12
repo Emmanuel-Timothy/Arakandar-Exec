@@ -21,6 +21,7 @@ python -m fluyt news                                  # this week's economic eve
 ```
 
 Forex/metals on OANDA: see [Forex and metals on OANDA](#forex-and-metals-on-oanda-fluytbrokersoanda-fluytfeedsoandapy).
+Forex, gold, oil, indices and stock CFDs on one MetaTrader 5 account: see the MetaTrader 5 section below.
 
 Environment variables (never put these in the config file; they are never logged):
 
@@ -206,6 +207,47 @@ python -m fluyt.backtest download --config config/fluyt.fx.yaml --symbols EURUSD
   `max_volume_participation: null` is required (OANDA volume is a tick count); weekends show up as
   "missing bars" warnings. Live strategy warm-up from OANDA candles is not implemented yet
   (`warmup_bars: 0`).
+
+## MetaTrader 5: forex, gold, oil, indices, stock CFDs (`fluyt/brokers/mt5`, `fluyt/feeds/mt5.py`)
+
+One MT5 account covers forex, metals, oil, index and stock CFDs. Windows only: the official
+`MetaTrader5` package drives a running MT5 terminal on the same machine.
+
+```bash
+pip install -e .[mt5]                       # Windows
+set MT5_DEMO_LOGIN=12345678                 # account number
+set MT5_DEMO_PASSWORD=...
+set MT5_DEMO_SERVER=Broker-Demo             # server name exactly as shown in the terminal
+python -m fluyt check --config config/fluyt.mt5.yaml --broker mt5
+python -m fluyt run   --config config/fluyt.mt5.yaml --broker mt5 --test-order EURUSD:buy:1000 --max-notional 1500 --round-trip --exit-after-test
+```
+
+| env var | needed for |
+|---|---|
+| `MT5_DEMO_LOGIN`, `MT5_DEMO_PASSWORD`, `MT5_DEMO_SERVER` | paper config: price feed (also with `--broker sim`) and `--broker mt5` |
+| `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER` | live only (`mode: live` + `live_confirmed: true` + `--confirm-live`) |
+| `MT5_TERMINAL_PATH` | optional: path to `terminal64.exe` |
+
+- **Account checks at connect (fail closed):** the logged-in account must be the configured login and
+  server, a DEMO account for paper and a REAL one for live, a NETTING account (hedging is refused:
+  there a sell opens a second position instead of reducing the first), in the base currency (no cent
+  accounts), with automated trading allowed and "Algo Trading" on in the terminal. Each symbol's
+  profit currency must equal the instrument's `quote_ccy`.
+- **One terminal session, one worker thread:** feed and adapter share it; every call has a deadline.
+  A call still queued when its deadline passes never runs (so a late order can never go out); a call
+  that started but did not finish is an unknown outcome and is reconciled from history.
+- **Orders:** one market deal per order (FOK when the symbol allows it, else IOC), tagged with the
+  `mt5.magic` number and the client id as comment (hashed when longer than 31 chars). LIMIT orders
+  (the manual test order) are marketable deals capped by the limit; on market-execution symbols the
+  server may fill slightly past it (`mt5_limit_breached` is logged). Quantity is in base units and
+  converted to lots with the contract size, rounded DOWN. The minimum is usually 0.01 lot: 1,000 EUR
+  on EURUSD, 1 oz on XAUUSD, hence `--max-notional 1500` for the test order.
+- **Positions:** the reconciler compares MT5 net positions with the risk gate in BOTH directions
+  (shorts included). Anything else on the bot's symbols in that account, such as a manual trade,
+  trips the kill switch. Use a separate account for manual trading.
+- **Not covered yet:** overnight swaps are not booked in the day P&L; index/oil daily breaks are not
+  in the market-hours calendar; no MT5 history download for backtests; never tested against a real
+  terminal (only an in-memory stand-in).
 
 ## Executor (`fluyt/execution`)
 
