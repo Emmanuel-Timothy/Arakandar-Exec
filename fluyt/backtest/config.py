@@ -19,6 +19,9 @@ class BacktestConfig(BaseModel):
     max_volume_participation: Decimal | None = Field(default=Decimal("0.1"), gt=0, le=1)
     allow_short: bool = False  # Binance spot: cannot sell more than held
     enforce_cash: bool = True  # buys need cash for notional + fee
+    # Perpetual futures funding, charged on |position| x mark of EVERY open position (long or short:
+    # conservative, the real sign flips) pro rata per second. 0 = spot (no funding).
+    funding_bps_per_8h: Decimal = Field(default=Decimal(0), ge=0)
     # Quote currency -> base currency for historical prices. Falls back to feeds.fx fixed_rate.
     # A live reference rate (USDT via USDCUSDT) is NOT reconstructed: set it here explicitly.
     fx_rates: dict[str, Decimal] = {}

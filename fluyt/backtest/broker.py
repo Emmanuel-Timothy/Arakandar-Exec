@@ -41,6 +41,8 @@ class SimBroker:
         self.fills: list[Fill] = []
         self._by_id: dict[str, Fill] = {}
         self.fees_paid = ZERO
+        self.funding_paid = ZERO
+        self._funding = cfg.funding_bps_per_8h * _BPS / Decimal(28800)  # per second
         self.turnover = ZERO
         self.trade_pnls: list[Decimal] = []  # realized PnL (gross of fees) per position-reducing fill
 
@@ -113,6 +115,15 @@ class SimBroker:
 
     async def cancel_all(self) -> None:
         return None  # IOC: nothing rests
+
+    def accrue_funding(self, marks: Mapping[str, Decimal], dt_s: float) -> None:
+        """Charge funding for dt_s seconds on every open position at its mark (futures only)."""
+        if not self._funding or dt_s <= 0:
+            return
+        notional = sum((abs(p.qty) * marks.get(s, p.avg) for s, p in self.positions.items() if p.qty), ZERO)
+        cost = notional * self._funding * Decimal(repr(dt_s))
+        self.cash -= cost
+        self.funding_paid += cost
 
     def equity(self, marks: Mapping[str, Decimal]) -> Decimal:
         """Cash + positions at marks (falls back to avg cost for a symbol with no mark)."""
