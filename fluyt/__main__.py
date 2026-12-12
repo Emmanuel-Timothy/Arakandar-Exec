@@ -63,11 +63,22 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--confirm-live", action="store_true",
                         help="required, on top of the config flags, to start with a LIVE config")
 
+    def replay_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--replay", metavar="CSV",
+                        help="replay prices from this CSV instead of connecting to any venue "
+                             "(paper + --broker sim only; see fluyt.feeds.replay)")
+        sp.add_argument("--replay-step", type=float, default=None,
+                        help="seconds between time steps of the replay file (default 1)")
+        sp.add_argument("--replay-end", choices=["loop", "hold", "stop"], default=None,
+                        help="at the end of the file: loop, hold the last prices (default) or stop")
+
     c = sub.add_parser("check", help="validate config and env vars; no network")
     broker_args(c)
+    replay_args(c)
 
     r = sub.add_parser("run", help="start feeds, risk gate, monitoring, broker and executor")
     broker_args(r)
+    replay_args(r)
     r.add_argument("--reduce-only", action="store_true",
                    help="start in reduce-only mode: only orders that shrink a position pass")
     r.add_argument("--no-strategies", action="store_true",
@@ -96,6 +107,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 # ---- commands ----------------------------------------------------------------------------
+def with_replay(app: AppConfig, args: argparse.Namespace) -> AppConfig:
+    """Apply --replay/--replay-step/--replay-end on top of the config's feeds.replay."""
+    from fluyt.feeds.config import ReplayConfig
+    path, step, end = (getattr(args, k, None) for k in ("replay", "replay_step", "replay_end"))
+    cur = app.feeds.replay
+    if path is None and cur is None:
+        if step is not None or end is not None:
+            raise StartupError("--replay-step/--replay-end need --replay (or feeds.replay)")
+        return app
+    raw = cur.model_dump() if cur is not None else {}
+    raw.update({k: v for k, v in (("path", path), ("step_s", step), ("on_end", end)) if v is not None})
+    rp = ReplayConfig.model_validate(raw)
+    return app.model_copy(update={"feeds": app.feeds.model_copy(update={"replay": rp})})
+
+
 def cmd_kill(app: AppConfig, reason: str) -> int:
     f = app.risk.kill_switch_file
     if f is None:
@@ -141,6 +167,8 @@ def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
     print(f"reduce-only file: {app.risk.reduce_only_file}"
           f"{'   (reduce_only: true in config)' if app.risk.reduce_only else ''}")
     print(f"executor log: {app.executor.log_path}")
+    if app.feeds.replay is not None:
+        print(f"prices: REPLAYED from {app.feeds.replay.path} (no venue connection)")
     if missing:
         print("missing env vars: " + ", ".join(missing), file=sys.stderr)
         return EXIT_REFUSED
@@ -247,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_kill(app, " ".join(args.reason))
         if args.cmd == "reduce-only":
             return cmd_reduce_only(app, " ".join(args.reason), args.off)
+        app = with_replay(app, args)
         if args.cmd == "check":
             return cmd_check(app, args.broker, args.confirm_live, os.environ)
         if getattr(args, "reduce_only", False):

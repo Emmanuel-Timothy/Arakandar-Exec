@@ -95,6 +95,8 @@ never trigger flatten-on-halt.
 - **Losing-streak pause** (`max_consecutive_losses` default 3, `loss_streak_pause_s` default
   3600): a round trip (flat to flat, partial exits included, fees counted) that loses money adds one
   to the streak, anything else resets it. At the limit every new entry pauses. Alert while paused.
+  For both, a position worth at most `flat_dust_notional` (default 5) counts as flat, so an exit
+  that leaves fee dust (Binance takes the buy fee in BTC) still closes the round trip.
 - **Single-order cap**: `max_order_notional` (all symbols), tightened by
   `max_order_notional_per_class` and a symbol's own `max_order_notional`; the smallest wins.
 - **Rate limits**: `max_orders_per_minute` (everything) and `max_orders_per_minute_per_strategy`
@@ -103,6 +105,25 @@ never trigger flatten-on-halt.
 Cooldowns and the streak are computed from fill timestamps, so restarts rebuild them from the
 journal; recent order times come back from its intent records, so a crash-and-restart loop cannot
 reset the rate limits.
+
+### Replayed prices (no network): `--replay`
+
+`run --broker sim --replay FILE.csv` replaces every venue feed with a CSV of quotes, so the whole bot
+(strategies, executor queue, risk gate, sim broker, journal, alerts, kill switch, restarts) runs end
+to end with no venue connection, e.g. in the cloud or while the FX market is closed. Paper + sim
+broker only; anything else refuses to start. Quotes go through the normal PriceBook checks and are
+stamped with the local clock, so tick-age limits behave as live. Strategy network warm-up is skipped.
+
+```bash
+python -m fluyt.backtest download --symbols BTCUSD --interval 1m --start 2025-03-01 --end 2025-03-02
+python -m fluyt.replay from-cache --symbols BTCUSD --interval 1m --start 2025-03-01 --end 2025-03-02 --out replay/btc.csv
+python -m fluyt run --replay replay/btc.csv --replay-step 0.5      # one CSV time step every 0.5s
+```
+
+CSV: `t,symbol,bid,ask` (venue quote currency; rows with the same `t` are one step; `symbol` is an
+instrument or `venue:VENUE_SYMBOL`). `--replay-end hold` (default) keeps re-publishing the last
+prices, `loop` starts again, `stop` stops publishing (prices go stale and orders are rejected). For
+a quick strategy check use `interval: 1s` and short lookbacks; also settable as `feeds.replay`.
 
 ## Forex and metals on OANDA (`fluyt/brokers/oanda`, `fluyt/feeds/oanda.py`)
 
@@ -287,6 +308,25 @@ taken as Binance buy commission and rounds sells down to `lot_step`. Not meant t
 For a quick end-to-end testnet check set `interval: 1m` and `enabled: true`, then
 `python -m fluyt run --broker binance` (or `--broker sim`).
 
+### Crypto trend ensemble (`fluyt/strategies/trend_ensemble.py`) - research candidate
+
+Long/flat on BTC + ETH, daily bars, MARKET orders (`crypto_trend` in the example config, disabled).
+Each day it averages three classic trend votes over 20/50/100/200 days: momentum (close vs the close
+n days ago), price vs its n-day average, and breakout (long after a close at the n-day high, flat
+after a close at the n/2-day low). The vote (0..1) times a volatility target (0.5 a year for the
+book) sets each coin's share of a fixed `capital`, capped at half each; it trades only when the
+target moves more than 20%, and sizes sells to what the wallet holds after Binance's buy fee.
+
+Backtest 2018-03 .. 2026-12 through the real executor and risk gate (fee 10 bp + slippage 5 bp,
+fixed 10k sizing): Sharpe 1.13, max drawdown 16% of equity (38% of capital at the worst point),
+buy-and-hold 50/50 Sharpe 0.52 with an 81% drawdown. Rules were chosen on 2018-2022; holdout
+2023-2026 Sharpe 0.87 (buy-and-hold 0.61), max drawdown 9% (68%). It earns most of its edge by
+being out of the market in crashes, and lags buy-and-hold in strong bull years (2020-2021, 2023-2024).
+Same rules on BNB, XRP, LTC, ADA (never used to design them): better Sharpe than holding on all four.
+Details and every robustness run: `python research/crypto_trend_report.py` (needs
+`config/fluyt.crypto-backtest.yaml` data); design grid `research/crypto_trend_grid.py`; the FX
+carry study that was rejected: `research/fx_carry_study.py`.
+
 ## Backtesting (`fluyt/backtest`)
 
 Historical bars -> strategy -> `OrderFactory` -> the **real** `OrderExecutor` -> the **real**
@@ -300,7 +340,8 @@ python -m fluyt.backtest run --strategy my.module:MyStrategy --symbols BTCUSD --
 
 - Data: Binance spot klines from the public market-data API (`data-api.binance.vision`, no keys;
   mainnet history, since testnet history is not meaningful), cached as one CSV per
-  venue/symbol/interval/UTC day under `backtest.data_dir`. Unfinished days are never cached;
+  venue/symbol/interval/UTC day under `backtest.data_dir` (consecutive missing days are fetched in
+  one request of up to 1000 klines, then split per day). Unfinished days are never cached;
   missing days fail the run; gaps (outages) are reported. Prices are converted to base currency
   with `backtest.fx_rates` (or a `feeds.fx` fixed rate). The live USDCUSDT reference is not
   replayed.

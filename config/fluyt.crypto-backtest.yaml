@@ -1,0 +1,74 @@
+# BACKTEST-ONLY config: daily crypto trend research on Binance spot klines (2017-08 onwards).
+#   python -m fluyt.backtest download --config config/fluyt.crypto-backtest.yaml \
+#       --symbols BTCUSD,ETHUSD,BNBUSD,XRPUSD,LTCUSD,ADAUSD --interval 1d --start 2017-08-17 --end 2026-12-11
+#   python -m fluyt.backtest run --config config/fluyt.crypto-backtest.yaml --strategy crypto_trend \
+#       --start 2018-01-01 --end 2026-12-11 --out results/crypto_trend
+#   python research/crypto_trend_report.py   (walk-forward, robustness, cost stress, cross-check)
+mode: paper
+live_confirmed: false
+
+risk:
+  # USD notionals; strategy capital 10k, each coin capped by the strategy below these.
+  max_position_notional_per_asset: {stock: 1, fx: 1, crypto: 10000, commodity: 1}
+  max_position_notional_per_class: {stock: 1, fx: 1, crypto: 20000, commodity: 1}
+  max_total_exposure: 20000
+  max_order_notional: 10000
+  max_daily_loss: 1500
+  flatten_on_daily_loss: true
+  max_orders_per_minute: 60
+  symbols:
+    BTCUSD: {asset_class: crypto}
+    ETHUSD: {asset_class: crypto}
+    BNBUSD: {asset_class: crypto}
+    XRPUSD: {asset_class: crypto}
+    LTCUSD: {asset_class: crypto}
+    ADAUSD: {asset_class: crypto}
+
+base_currency: USD
+instruments:
+  BTCUSD: {venue: binance, venue_symbol: BTCUSDT, base_asset: BTC, quote_ccy: USDT}
+  ETHUSD: {venue: binance, venue_symbol: ETHUSDT, base_asset: ETH, quote_ccy: USDT}
+  BNBUSD: {venue: binance, venue_symbol: BNBUSDT, base_asset: BNB, quote_ccy: USDT}
+  XRPUSD: {venue: binance, venue_symbol: XRPUSDT, base_asset: XRP, quote_ccy: USDT}
+  LTCUSD: {venue: binance, venue_symbol: LTCUSDT, base_asset: LTC, quote_ccy: USDT}
+  ADAUSD: {venue: binance, venue_symbol: ADAUSDT, base_asset: ADA, quote_ccy: USDT}
+
+feeds:
+  fx:
+    USDT: {fixed_rate: 1}
+
+backtest:
+  initial_cash: 10000
+  fee_bps: 10                     # Binance spot taker 0.10%
+  slippage_bps: 5                 # adverse, on the next day's open (daily rebalance, small size)
+  latency_s: 0.25
+  max_fill_wait_s: 172800         # daily bars: a missing day may delay a fill
+  max_volume_participation: 0.01
+  allow_short: false              # spot, long/flat
+  enforce_cash: true
+  fx_rates: {USDT: 1}
+  annualization_days: 365
+  data_dir: data/klines
+  binance_data_url: https://data-api.binance.vision
+  http_timeout_s: 10
+  http_retries: 5
+
+strategies:
+  crypto_trend:
+    spec: fluyt.strategies:TrendEnsemble
+    params:
+      symbols: [BTCUSD, ETHUSD]
+      capital: "10000"            # fixed sizing capital, USD (no compounding)
+      target_vol: 0.5             # portfolio, annual; each coin 0.5 / sqrt(2) = 35% (BTC runs ~60-80%)
+      lookbacks: [20, 50, 100, 200]
+      vol_window: 60
+      bars_per_year: 365
+      max_weight: 0.5             # per coin: book <= capital (spot, no leverage)
+      rebalance_buffer: 0.2
+      lot: {BTCUSD: "0.00001", ETHUSD: "0.0001"}   # Binance LOT_SIZE steps
+      min_notional: "10"          # Binance minimum is 5 USDT
+      buy_fee_in_base: false      # backtest fees are charged in quote; true live unless paying in BNB
+      strategy_id: tre
+    enabled: false
+    interval: 1d
+    host_mode: inline

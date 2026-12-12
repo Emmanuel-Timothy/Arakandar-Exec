@@ -28,12 +28,14 @@ risk:
   cooldown_after_exit_s: 60    # after a symbol's position closes, no re-entry there for this long
   max_consecutive_losses: 3    # this many losing round trips in a row (fees in) pause entries...
   loss_streak_pause_s: 3600    # ...for this long. 0 disables either guard.
+  flat_dust_notional: 5        # a position worth <= this counts as closed for those two (fee dust)
   persist_kill_switch: true  # an automatic trip also creates kill_switch_file: restarts stay halted
   day_rollover_utc: "00:00"  # daily loss limit resets at this UTC time
   symbols:
     AAPL: {asset_class: stock}
     EURUSD: {asset_class: fx}
     BTCUSD: {asset_class: crypto, max_position_notional: 3000}
+    ETHUSD: {asset_class: crypto, max_position_notional: 3000}
     XAUUSD: {asset_class: commodity}
 
 executor:
@@ -60,6 +62,7 @@ base_currency: USD  # every price and notional the risk gate sees is in this cur
 # Internal symbol (risk.symbols key, Order.symbol) -> venue listing. Order.qty is in base_asset.
 instruments:
   BTCUSD: {venue: binance, venue_symbol: BTCUSDT, base_asset: BTC, quote_ccy: USDT}
+  ETHUSD: {venue: binance, venue_symbol: ETHUSDT, base_asset: ETH, quote_ccy: USDT}
 
 feeds:
   stale_after_s: 5         # symbol_stale event when no valid tick this long
@@ -146,3 +149,29 @@ strategies:
     max_consecutive_errors: 3
     warmup_bars: 60       # >= slow, so it can trade from the first live bar; 0 = warm up live
     warmup_url: https://testnet.binance.vision   # SAME network as feeds.binance.ws_url
+  crypto_trend:
+    # Long/flat trend ensemble on BTC + ETH, daily bars: the research candidate (see
+    # research/crypto_trend_report.py and config/fluyt.crypto-backtest.yaml for the full backtest).
+    spec: fluyt.strategies:TrendEnsemble
+    params:
+      symbols: [BTCUSD, ETHUSD]
+      capital: "5800"         # fixed sizing capital, USD: each coin <= 2900, under the 3000
+                              # risk.symbols caps with room for slippage (prices drift between
+                              # rebalances: a coin can reach ~1.25x its share before it is trimmed)
+      target_vol: 0.5         # annual, whole book; most of the time the book is well under capital
+      lookbacks: [20, 50, 100, 200]   # days; momentum + moving average + breakout votes
+      vol_window: 60
+      bars_per_year: 365
+      max_weight: 0.5         # per coin, share of capital at each rebalance (spot: no leverage)
+      rebalance_buffer: 0.2   # trade only when the target moves > 20% (fewer fees)
+      lot: {BTCUSD: "0.00001", ETHUSD: "0.0001"}   # Binance LOT_SIZE steps
+      min_notional: "10"      # skip smaller orders (Binance minimum 5 USDT; fee dust)
+      buy_fee_in_base: true   # Binance takes the buy fee in the coin: sells size to the wallet
+      strategy_id: tre
+    enabled: false
+    interval: 1d              # one decision a day, at the 00:00 UTC daily close
+    host_mode: process
+    warmup_bars: 260          # >= 201 (longest lookback + 1), so it trades from the first live day
+    warmup_url: https://testnet.binance.vision   # SAME network as feeds.binance.ws_url. Testnet
+                              # prices are not real market prices: on testnet this checks the
+                              # plumbing, not the strategy.

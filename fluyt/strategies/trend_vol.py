@@ -127,4 +127,10 @@ class TrendVolTarget(Strategy):
         if qty <= ZERO:
             return []
         side = Side.BUY if delta > 0 else Side.SELL
-        return [OrderIntent(bar.symbol, side, qty, tag=f"target={tgt} pos={pos}")]
+        tag = f"target={tgt} pos={pos}"
+        if tgt != 0 and pos != 0 and (tgt > 0) != (pos > 0) and abs(pos) < qty:
+            # Flip: close first, then open. The close is a reducing order, so the risk gate's entry
+            # guards and order cap never block it; only the new leg is checked as an entry.
+            return [OrderIntent(bar.symbol, side, abs(pos), tag=f"close {tag}"),
+                    OrderIntent(bar.symbol, side, qty - abs(pos), tag=f"open {tag}")]
+        return [OrderIntent(bar.symbol, side, qty, tag=tag)]

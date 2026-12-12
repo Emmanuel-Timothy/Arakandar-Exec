@@ -58,6 +58,7 @@ class PriceBook:
         for sym, ins in self.instruments.items():
             self._route.setdefault((ins.venue, ins.venue_symbol), []).append(sym)
         self._quotes: dict[str, Quote] = {}
+        self._created = clock()
         self._fx_down: set[str] = set()
         self._jumps: dict[str, int] = {}
         self._subs: list[asyncio.Queue[Tick]] = []
@@ -104,6 +105,9 @@ class PriceBook:
     def _publish(self, sym: str, ccy: str, bid: Decimal, ask: Decimal, ts: float) -> None:
         rate, why = self.fx.check(ccy, self._clock())
         if rate is None:
+            if (not self.fx.has_reference(ccy) and ccy in self.fx.cfg
+                    and self._clock() - self._created < self.cfg.silent_after_s):
+                return  # startup: a cross (AUD/JPY) can arrive before its reference (USD/JPY)
             if ccy not in self._fx_down:
                 self._fx_down.add(ccy)
                 self._emit(FeedEvent(self._clock(), "fx", FeedEventKind.FX_UNAVAILABLE, ccy, why))

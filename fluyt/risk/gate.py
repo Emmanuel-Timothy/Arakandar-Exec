@@ -269,7 +269,8 @@ class RiskGate:
                     self._qavg[fill.symbol] = qp
             pos.qty = new_qty
         self.realized_today -= fill.fee
-        self._track_trade(fill.symbol, old_qty, pos.qty, self.realized_today - realized_before, fill.ts)
+        self._track_trade(fill.symbol, old_qty, pos.qty, self.realized_today - realized_before, fill.ts,
+                          fill.price)
         if fill.symbol not in self._marks:
             self._marks[fill.symbol] = (fill.price, fill.ts)
         if qt and fill.symbol not in self._qmarks:
@@ -281,13 +282,21 @@ class RiskGate:
                 del self._pending[fill.client_order_id]
         self._check_daily_loss()
 
-    def _track_trade(self, symbol: str, old: Decimal, new: Decimal, pnl: Decimal, ts: float) -> None:
-        """Round-trip bookkeeping for the exit cooldown and the loss-streak pause."""
+    def _track_trade(self, symbol: str, old: Decimal, new: Decimal, pnl: Decimal, ts: float,
+                     price: Decimal) -> None:
+        """Round-trip bookkeeping for the exit cooldown and the loss-streak pause. A position worth
+        at most flat_dust_notional counts as flat: an exit that leaves fee dust (Binance takes the buy
+        fee in the coin, so the strategy sells qty - fee) still closes the round trip."""
+        dust = self.cfg.flat_dust_notional
+
+        def flat(q: Decimal) -> bool:
+            return q == 0 or abs(q) * price <= dust
+
         self._trade_pnl[symbol] = self._trade_pnl.get(symbol, ZERO) + pnl
-        if old == 0 or (new != 0 and (new > 0) == (old > 0)):
+        if flat(old) or (not flat(new) and (new > 0) == (old > 0)):
             return  # opened or still the same round trip
         trade = self._trade_pnl.pop(symbol)
-        if new != 0:  # flipped through zero: the rest starts a new round trip
+        if not flat(new):  # flipped through zero: the rest starts a new round trip
             self._trade_pnl[symbol] = ZERO
         cfg = self.cfg
         if cfg.cooldown_after_exit_s:

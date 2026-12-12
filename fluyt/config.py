@@ -67,6 +67,9 @@ class RiskConfig(_Strict):
     cooldown_after_exit_s: float = Field(default=60.0, ge=0)
     max_consecutive_losses: int = Field(default=3, ge=0)
     loss_streak_pause_s: float = Field(default=3600.0, ge=0)
+    # For the cooldown / loss-streak round-trip bookkeeping only: a position worth at most this
+    # (base currency) counts as closed, e.g. the fee dust a Binance exit leaves behind.
+    flat_dust_notional: Decimal = Field(default=Decimal(5), ge=0)
     max_price_deviation_pct: Decimal = Field(default=Decimal("5"), gt=0)  # limit vs mark
     kill_switch_file: Path | None = None  # trading halts while this file exists
     kill_switch_allows_reducing: bool = False

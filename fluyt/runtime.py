@@ -84,6 +84,8 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
     if qsyms and broker.value not in QUOTE_PNL_BROKERS:
         raise StartupError(f"--broker {broker.value} does not report quote-currency fill prices, needed "
                            f"for {', '.join(qsyms)}")
+    if app.feeds.replay is not None and (app.is_live or broker is not BrokerKind.SIM):
+        raise StartupError("feeds.replay (replayed prices) is only allowed in paper mode with --broker sim")
     if app.is_live:
         if broker is BrokerKind.SIM:
             raise StartupError("live config needs a real broker (--broker binance|oanda)")
@@ -112,7 +114,8 @@ def missing_env(app: AppConfig, broker: BrokerKind, env: Mapping[str, str]) -> l
     need: list[str] = []
     if broker is BrokerKind.BINANCE:
         need += ENV_LIVE if app.is_live else ENV_TESTNET
-    if broker is BrokerKind.OANDA or any(i.venue == "oanda" for i in app.instruments.values()):
+    oanda_feed = app.feeds.replay is None and any(i.venue == "oanda" for i in app.instruments.values())
+    if broker is BrokerKind.OANDA or oanda_feed:
         need += oanda_env_names(app.is_live)  # the OANDA price stream needs the token too
     return [n for n in dict.fromkeys(need) if not env.get(n, "").strip()]
 
@@ -212,7 +215,8 @@ class Runtime:
     @property
     def venue(self) -> str:
         if self.broker_kind is BrokerKind.SIM:
-            return "simulated fills (PaperBroker)"
+            rp = self.app.feeds.replay
+            return "simulated fills (PaperBroker)" + (f", REPLAYED prices from {rp.path}" if rp else "")
         return getattr(self.broker, "base_url", "binance")
 
     @property
