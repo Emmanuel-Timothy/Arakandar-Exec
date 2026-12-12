@@ -132,3 +132,56 @@ feeds.health()                                  # {"binance": FeedHealth(connect
 - Events (`FeedEvent`, via `on_event`): connected, disconnected, reconnecting, symbol_stale,
   symbol_recovered, feed_silent (always followed by a reconnect; cleared by connected),
   fx_unavailable, fx_recovered, error. Each fires once per transition.
+
+## Strategies (`fluyt/strategy`)
+
+One interface for live and backtest. A strategy is sync, deterministic, does no I/O, never reads
+the clock, and is picklable. It returns `OrderIntent`s; it never places orders.
+
+```python
+from fluyt.strategy import Bar, OrderIntent, PortfolioView, Strategy
+
+class MyStrategy(Strategy):
+    strategy_id = "my_v1"            # [A-Za-z0-9_-]{1,10}, part of client_order_id
+    symbols = ("BTCUSD",)
+    def on_bar(self, bar: Bar, view: PortfolioView) -> list[OrderIntent]: ...
+    def on_fill(self, fill) -> None: ...  # optional
+```
+
+- `Bar`: OHLCV in base currency; the strategy sees it at `end_ts` (bar close).
+- `OrderFactory` turns intents into `Order`s for both paths: `client_order_id =
+  <strategy_id>-<run_id>-<seq>` (Binance-safe, random `run_id` per start so ids never repeat),
+  `asset_class` from `risk.symbols`, `tick_ts = bar.end_ts`.
+- `StrategyHost(factory, mode="process")` keeps the strategy in its own worker process, so its
+  compute never blocks the event loop; a timeout or exception yields no orders.
+- Live: `StrategyRunner(host, factory, executor, feeds.book, gate, interval_s)` builds bars from
+  `PriceBook` ticks (`BarBuilder`) and sends orders only through `executor.submit`. A strategy that
+  errors `max_consecutive_errors` times in a row is stopped.
+
+## Backtesting (`fluyt/backtest`)
+
+Historical bars -> strategy -> `OrderFactory` -> the **real** `OrderExecutor` -> the **real**
+`RiskGate` -> `SimBroker`. Only the broker, the clock and the price source are simulated.
+
+```bash
+python -m fluyt.backtest download --symbols BTCUSD --interval 1h --start 2025-01-01 --end 2025-12-31
+python -m fluyt.backtest run --strategy my.module:MyStrategy --symbols BTCUSD --interval 1h \
+    --start 2025-01-01 --end 2025-12-31 --out results/my_v1
+```
+
+- Data: Binance spot klines from the public market-data API (`data-api.binance.vision`, no keys;
+  mainnet history, since testnet history is not meaningful), cached as one CSV per
+  venue/symbol/interval/UTC day under `backtest.data_dir`. Unfinished days are never cached;
+  missing days fail the run; gaps (outages) are reported. Prices are converted to base currency
+  with `backtest.fx_rates` (or a `feeds.fx` fixed rate). The live USDCUSDT reference is not
+  replayed.
+- Fill model (`backtest:` config): the order reaches the venue at bar close + `latency_s` and fills
+  at the open of the bar trading then, moved `slippage_bps` against you; `fee_bps` on notional;
+  at most `max_volume_participation` of that bar's volume (rest unfilled, IOC); spot rules (no
+  shorting, buys need cash). Limit orders are IOC.
+- Per timestamp: day rollover (`gate.reset_day`), marks into the gate, daily-loss flatten if
+  `risk.flatten_on_daily_loss`, then the strategy, then its orders, one at a time.
+- Output: PnL, return, annualized Sharpe (daily returns, `annualization_days`), max drawdown,
+  orders/fills/partials, rejects by reason (`risk:<code>`, `broker:<reason>`), fees, turnover,
+  closed trades, win rate; `--out` also writes `equity.csv` and `fills.csv`.
+- From a live process, use `run_backtest_in_process(...)`: it runs in a separate process.

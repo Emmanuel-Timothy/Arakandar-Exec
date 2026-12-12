@@ -83,3 +83,20 @@ binance:
   connect_timeout_s: 2
   rate_limit_headroom: 0.8  # refuse requests above 80% of Binance's weight/order limits
   startup_retries: 3
+
+# Backtests only (python -m fluyt.backtest). Never read by live trading.
+backtest:
+  initial_cash: 10000
+  fee_bps: 10                     # Binance spot taker 0.10%
+  slippage_bps: 2                 # adverse, applied to the fill bar's open
+  latency_s: 0.25                 # bar close -> order at venue; fills at the open of the bar trading then
+  max_fill_wait_s: 300            # no bar that soon (data gap) -> order rejected
+  max_volume_participation: 0.1   # max share of the fill bar's volume; rest unfilled (IOC). null = no cap
+  allow_short: false              # spot
+  enforce_cash: true
+  fx_rates: {USDT: 1}             # historical USDT->USD; the live USDCUSDT reference is not replayed
+  annualization_days: 365         # Sharpe; ~252 for stocks
+  data_dir: data/klines           # cache: <venue>/<venue_symbol>/<interval>/<YYYY-MM-DD>.csv
+  binance_data_url: https://data-api.binance.vision   # public mainnet market data, no keys
+  http_timeout_s: 10
+  http_retries: 5
