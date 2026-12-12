@@ -1,0 +1,106 @@
+# Forex, gold, oil and a stock index through ONE MetaTrader 5 account. Copy to config/fluyt.mt5.yaml:
+#   python -m fluyt check --config config/fluyt.mt5.yaml --broker mt5
+#   python -m fluyt run   --config config/fluyt.mt5.yaml --broker mt5      # MT5 DEMO account
+# Needs Windows, `pip install -e .[mt5]`, and the MT5 terminal installed with the account added once
+# by hand. In the terminal switch on "Algo Trading". No secrets here. Env:
+#   paper: MT5_DEMO_LOGIN (account number), MT5_DEMO_PASSWORD, MT5_DEMO_SERVER (as shown at login)
+#   live:  MT5_LOGIN, MT5_PASSWORD, MT5_SERVER        optional: MT5_TERMINAL_PATH (terminal64.exe)
+# The account must be: a DEMO account (paper) / REAL (live, checked at connect), NETTING (not
+# hedging), in USD (not a cent account). The adapter refuses to start otherwise.
+#
+# SYMBOL NAMES DIFFER PER BROKER (EURUSD vs EURUSD.m vs EURUSDm; oil XTIUSD vs USOIL vs WTI; the S&P
+# 500 index US500 vs SPX500 vs US500Cash). Copy the exact names from the terminal's Market Watch into
+# venue_symbol. quote_ccy must equal the symbol's profit currency (checked at startup).
+mode: paper            # paper (default) | live
+live_confirmed: false  # live requires mode: live AND live_confirmed: true (and --confirm-live)
+
+risk:
+  # All notionals in USD. Index / stock CFD notional = units x price (1 US500 unit ~ 6,000 USD).
+  max_position_notional_per_asset: {stock: 6000, fx: 20000, crypto: 1, commodity: 10000}
+  max_position_notional_per_class: {stock: 12000, fx: 50000, crypto: 1, commodity: 15000}
+  max_total_exposure: 60000
+  max_order_notional: 10000
+  max_daily_loss: 500
+  flatten_on_daily_loss: true
+  max_tick_age_s: 10
+  max_tick_age_s_by_class: {fx: 10, commodity: 10, stock: 10}
+  max_clock_skew_s: 2
+  duplicate_window_s: 2
+  max_orders_per_minute: 30
+  max_orders_per_minute_per_strategy: 10
+  max_price_deviation_pct: 1
+  kill_switch_file: state/fluyt-mt5.KILL
+  kill_switch_allows_reducing: false
+  reduce_only: false
+  reduce_only_file: state/fluyt-mt5.REDUCE_ONLY
+  cooldown_after_exit_s: 300
+  max_consecutive_losses: 3
+  loss_streak_pause_s: 14400
+  flat_dust_notional: 5
+  symbols:
+    EURUSD: {asset_class: fx}
+    GBPUSD: {asset_class: fx}
+    USDJPY: {asset_class: fx}
+    XAUUSD: {asset_class: commodity}
+    XTIUSD: {asset_class: commodity, max_position_notional: 5000}
+    # A broad index rather than single stocks: one CFD on 500 companies.
+    US500: {asset_class: stock}
+
+executor:
+  max_quote_age_s: 10
+  broker_timeout_s: 5      # > mt5.call_timeout_s + mt5.reconcile_max_wait_s
+  broker_retries: 3
+  log_path: logs/executor-mt5.jsonl
+  journal_path: state/orders-mt5.jsonl
+  position_check_s: 120    # MT5 net positions are compared both ways (longs and shorts)
+  position_tolerance_pct: 0
+  position_dust_notional: 2
+
+base_currency: USD   # must equal the MT5 account currency (checked at startup)
+
+# Order.qty is in base_asset units: EUR for EURUSD, oz for XAUUSD, barrels for XTIUSD, index units
+# for US500. The adapter converts to lots with the symbol's contract size and rounds DOWN.
+instruments:
+  EURUSD: {venue: mt5, venue_symbol: EURUSD, base_asset: EUR, quote_ccy: USD, hours: fx}
+  GBPUSD: {venue: mt5, venue_symbol: GBPUSD, base_asset: GBP, quote_ccy: USD, hours: fx}
+  USDJPY: {venue: mt5, venue_symbol: USDJPY, base_asset: USD, quote_ccy: JPY, hours: fx}
+  XAUUSD: {venue: mt5, venue_symbol: XAUUSD, base_asset: XAU, quote_ccy: USD, hours: metals}
+  # Oil and index CFDs also close for weekends like fx; their daily breaks (~1h) are not modelled,
+  # so expect a short stale alert then (no trading impact: stale prices only block orders).
+  XTIUSD: {venue: mt5, venue_symbol: XTIUSD, base_asset: WTI, quote_ccy: USD, hours: fx}
+  US500: {venue: mt5, venue_symbol: US500, base_asset: US500, quote_ccy: USD, hours: fx}
+
+feeds:
+  stale_after_s: 15
+  silent_after_s: 15
+  max_spread_pct: 0.5
+  max_jump_pct: 3
+  jump_confirm_ticks: 3
+  market_open_grace_s: 600
+  reconnect: {backoff_base_s: 1, backoff_max_s: 30, jitter: 0.2, healthy_after_s: 60}
+  fx:
+    # JPY -> USD = 1 / mid(USDJPY) from the same terminal (never a fixed rate: see fluyt.fx example).
+    JPY: {venue: mt5, venue_symbol: USDJPY, invert: true, expected_rate: 0.0066, max_deviation_pct: 25, max_age_s: 120}
+  mt5:
+    poll_interval_s: 0.25
+    call_timeout_s: 2
+    restamp_max_age_s: 120   # an unchanged price older than this stops being refreshed (goes stale)
+
+monitoring:
+  sinks: [log, telegram]
+  telegram_min_severity: warning
+  feed_stale_s: 15
+  position_price_stale_s: 60
+
+# MetaTrader 5 adapter. DEMO unless mode: live + live_confirmed: true. Credentials from env only.
+mt5:
+  call_timeout_s: 3          # call_timeout_s + reconcile_max_wait_s must be < executor.broker_timeout_s
+  connect_timeout_ms: 10000
+  magic: 861001              # marks this bot's orders; one value per running bot
+  deviation_points: 20       # max slippage for instant-execution symbols
+  not_found_grace_s: 10
+  reconcile_max_wait_s: 1
+  history_lookback_days: 7
+  startup_retries: 3
+
+strategies: {}

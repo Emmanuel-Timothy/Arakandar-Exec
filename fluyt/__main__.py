@@ -1,12 +1,12 @@
 """Fluyt entry point.
 
-  python -m fluyt check [--broker sim|binance|oanda]   validate config + env, no network
-  python -m fluyt run   [--broker sim|binance|oanda] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
+  python -m fluyt check [--broker sim|binance|oanda|mt5]   validate config + env, no network
+  python -m fluyt run   [--broker sim|binance|oanda|mt5] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
   python -m fluyt kill  [reason]                     halt all trading (touches the kill file)
   python -m fluyt reduce-only [reason] | --off       exits only / back to normal (reduce-only file)
 
 Paper is the default. --broker binance uses the Binance TESTNET and --broker oanda the OANDA
-PRACTICE account unless the config is live, and a live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
+PRACTICE account (--broker mt5 a MetaTrader 5 DEMO account) unless the config is live, and a live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
 `run` starts every `strategies:` entry with enabled: true (orders go through the one executor and
 the risk gate); --no-strategies starts none.
 """
@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     def broker_args(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--broker", type=BrokerKind, choices=list(BrokerKind), default=BrokerKind.SIM,
                         help="sim: simulated fills (default). binance: Binance testnet. oanda: OANDA "
-                             "practice account. Real money only with a live config + --confirm-live")
+                             "practice account. mt5: MetaTrader 5 demo account (Windows). Real money only with a live config + --confirm-live")
         sp.add_argument("--confirm-live", action="store_true",
                         help="required, on top of the config flags, to start with a LIVE config")
 
@@ -103,6 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
     ro = sub.add_parser("reduce-only", help="exits only: creates risk.reduce_only_file (--off removes it)")
     ro.add_argument("reason", nargs="*", help="written into the file")
     ro.add_argument("--off", action="store_true", help="lift reduce-only (deletes the file)")
+    n = sub.add_parser("news", help="refresh the news calendar once and list upcoming blackouts")
+    n.add_argument("--days", type=float, default=7.0, help="how far ahead to list (default 7)")
+    n.add_argument("--offline", action="store_true", help="cache and news.files only, no fetch")
     return p
 
 
@@ -159,7 +162,7 @@ def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
     missing = missing_env(app, broker, env)
     if "telegram" in app.monitoring.sinks:
         missing += [n for n in ("FLUYT_TELEGRAM_BOT_TOKEN", "FLUYT_TELEGRAM_CHAT_ID") if not env.get(n)]
-    net = {BrokerKind.BINANCE: " (testnet)", BrokerKind.OANDA: " (practice)"}
+    net = {BrokerKind.BINANCE: " (testnet)", BrokerKind.OANDA: " (practice)", BrokerKind.MT5: " (demo)"}
     print(f"mode: {'LIVE' if app.is_live else 'PAPER'}   broker: {broker.value}"
           f"{'' if app.is_live else net.get(broker, '')}")
     print(f"instruments: {', '.join(sorted(app.instruments)) or '(none)'}")
@@ -262,6 +265,30 @@ async def _test_order(rt: Runtime, spec: ManualOrderSpec, args: argparse.Namespa
     return EXIT_OK if all(r.status is ExecStatus.FILLED for r in reports) else EXIT_TEST_FAILED
 
 
+def cmd_news(app: AppConfig, days: float, offline: bool) -> int:
+    """Works with news.enabled false too, so the calendar can be checked before turning it on."""
+    from datetime import datetime, timezone
+    from fluyt.news import NewsFeed, build_calendar
+    syms = {s: v.asset_class for s, v in app.risk.symbols.items()}
+    cal = build_calendar(app.news, app.instruments, syms)
+    feed = NewsFeed(app.news, cal)
+    feed.load_startup()
+    if not offline and app.news.sources and not asyncio.run(feed.refresh()):
+        print(f"refresh FAILED: {cal.last_error} (showing cached events)", file=sys.stderr)
+    now = time.time()
+    print(f"news blackouts {'ON' if app.news.enabled else 'OFF (news.enabled: false)'}; "
+          f"min impact {app.news.min_impact}; {len(cal.events)} event(s) loaded")
+    if st := cal.stale_reason(now):
+        print(f"WARNING: {st}")
+    for e in cal.upcoming(now - 3600, days * 86400):
+        b, a = cal.window(e)
+        hit = cal.symbols_for(e)
+        t = datetime.fromtimestamp(e.ts, timezone.utc).astimezone().strftime("%a %d %b %H:%M %Z")
+        print(f"{t}  {e.currency:<6} {e.title:<40} -{b / 60:.0f}m/+{a / 60:.0f}m  "
+              f"{', '.join(hit) if hit else '(no configured symbol)'}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.log_level)
@@ -275,6 +302,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_kill(app, " ".join(args.reason))
         if args.cmd == "reduce-only":
             return cmd_reduce_only(app, " ".join(args.reason), args.off)
+        if args.cmd == "news":
+            return cmd_news(app, args.days, args.offline)
         app = with_replay(app, args)
         if args.cmd == "check":
             return cmd_check(app, args.broker, args.confirm_live, os.environ)

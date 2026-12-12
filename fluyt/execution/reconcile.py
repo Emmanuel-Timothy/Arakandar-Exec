@@ -6,8 +6,11 @@ restore_gate(gate, state)      rebuild positions / day PnL from the journal (sta
 Reconciler.resolve_open()      orders sent with no final answer (in flight at a crash, or UNKNOWN
                                after a timeout): ask the broker, then apply the answer through
                                OrderExecutor.resolve_late (risk gate + journal). Catches late fills.
-Reconciler.check_positions()   gate positions vs broker balances; the broker holding LESS than the
-                               gate believes trips the kill switch (sells would fail or oversell).
+Reconciler.check_positions()   gate positions vs the broker. Spot brokers (BalanceSource): the
+                               broker holding LESS than the gate believes trips the kill switch
+                               (sells would fail or oversell). Margin/CFD brokers with signed net
+                               positions (PositionSource, e.g. MT5): two-sided, any difference
+                               beyond tolerance either way (longs AND shorts) trips it.
 Reconciler.run()               both of the above on a timer, off the order path.
 
 Nothing here resets the kill switch. An order the broker still cannot answer for at startup trips
@@ -106,6 +109,8 @@ class Reconciler:
     # ---- positions vs balances --------------------------------------------------------------
     async def check_positions(self) -> bool | None:
         """True ok, False mismatch (kill switch tripped), None skipped (no capability / busy)."""
+        if getattr(self._broker, "get_positions", None) is not None:
+            return await self._check_net_positions()
         get = getattr(self._broker, "get_balances", None)
         asset_of = getattr(self._broker, "balance_asset", None)
         if get is None or asset_of is None or self._ex.current_cid is not None:
@@ -137,6 +142,42 @@ class Reconciler:
             self._sink.emit("position_mismatch", mismatches=bad)
             return False
         self._sink.emit("position_check_ok", assets=sorted(want))
+        return True
+
+    async def _check_net_positions(self) -> bool | None:
+        """Signed broker net positions vs signed gate positions, per symbol, both directions. A
+        difference counts when it exceeds position_tolerance_pct of the gate's |qty| AND is worth
+        more than position_dust_notional (unpriced: always counts)."""
+        if self._ex.current_cid is not None:
+            return None
+        before = self._ex.processed
+        c = self._cfg
+        held: dict[str, Decimal] = await call_with_retry(
+            self._broker.get_positions, timeout=c.broker_timeout_s,  # type: ignore[attr-defined]
+            retries=c.broker_retries, backoff_base=c.backoff_base_s, backoff_max=c.backoff_max_s,
+            retry_on_timeout=True)
+        if self._ex.current_cid is not None or self._ex.processed != before:
+            return None
+        mine = getattr(self._broker, "position_symbols", None)
+        syms = set(mine()) if mine is not None else set(held)
+        gate = self._gate.positions
+        tol = c.position_tolerance_pct / 100
+        bad: list[dict[str, Any]] = []
+        for sym in sorted(syms | (set(held) & set(gate))):
+            want = gate[sym].qty if sym in gate else ZERO
+            have = held.get(sym, ZERO)
+            diff = abs(have - want)
+            if not diff or diff <= abs(want) * tol:
+                continue
+            m = self._gate.mark_price(sym)
+            if m is not None and m > 0 and diff * m <= c.position_dust_notional:
+                continue
+            bad.append({"symbol": sym, "gate_qty": str(want), "broker_qty": str(have)})
+        if bad:
+            self._kill.trip(f"positions do not match broker positions: {bad}")
+            self._sink.emit("position_mismatch", mismatches=bad)
+            return False
+        self._sink.emit("position_check_ok", assets=sorted(syms))
         return True
 
     # ---- background loop --------------------------------------------------------------------

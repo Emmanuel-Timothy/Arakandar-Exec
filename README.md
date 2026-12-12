@@ -17,9 +17,11 @@ python -m fluyt run --broker binance --test-order BTCUSD:buy:0.0001 --round-trip
 python -m fluyt kill "reason"                         # from another terminal: halt all trading
 python -m fluyt reduce-only "reason"                  # exits only, no new entries (--off to lift)
 python -m fluyt run --reduce-only                     # start in reduce-only mode
+python -m fluyt news                                  # this week's economic events and what each blocks
 ```
 
 Forex/metals on OANDA: see [Forex and metals on OANDA](#forex-and-metals-on-oanda-fluytbrokersoanda-fluytfeedsoandapy).
+Forex, gold, oil, indices and stock CFDs on one MetaTrader 5 account: see the MetaTrader 5 section below.
 
 Environment variables (never put these in the config file; they are never logged):
 
@@ -102,9 +104,41 @@ never trigger flatten-on-halt.
 - **Rate limits**: `max_orders_per_minute` (everything) and `max_orders_per_minute_per_strategy`
   (default 30, overrides in `strategy_max_orders_per_minute`; the risk flatten is exempt).
 
+- **News blackout** (`news:`, `fluyt/news`): no new entry in a symbol from shortly before to
+  shortly after a scheduled high-impact event that touches one of its currencies. See
+  [News blackouts](#news-blackouts-fluytnews).
+
 Cooldowns and the streak are computed from fill timestamps, so restarts rebuild them from the
 journal; recent order times come back from its intent records, so a crash-and-restart loop cannot
 reset the rate limits.
+
+### News blackouts (`fluyt/news`)
+
+Fluyt does not trade the news. It steps aside from it: around scheduled high-impact releases
+(FOMC, NFP, CPI, central bank decisions...) spreads widen, prices gap and stops slip, and the
+direction is a coin flip for anyone not co-located with the data. In 2008-2026 Fed H.10 data,
+EUR/USD and USD/JPY daily moves on central bank decision days were 1.3-1.8x a normal day, and about
+a fifth of the largest 1% of daily moves fell on those ~4% of days.
+
+- **Source**: ForexFactory's free weekly calendar JSON (`news.sources: [forexfactory]`, all G10
+  currencies, impact-rated, no key). Refreshed hourly by its own asyncio task; the risk gate only
+  reads the in-memory calendar, so no order ever waits on the network. The last good calendar is
+  saved to `news.cache_file` and loaded at startup.
+- **Your own events**: `news.files`, CSV `time_utc,currency,impact,title`. `currency` may be a
+  currency (USD), a coin (BTC), an asset class (CRYPTO, FX, COMMODITY, STOCK) or ALL. Re-read on
+  every refresh; a malformed file refuses startup. Backtests use these files (no network).
+- **Matching**: an event touches a symbol when its currency is the instrument's base asset or
+  quote currency (USDT counts as USD via `currency_aliases`, so US CPI pauses BTCUSD entries), or
+  is listed for its class in `class_currencies`.
+- **Windows**: `before_s`/`after_s` (15 min / 15 min); `news.windows` overrides by title regex:
+  rate decisions 30 min before to 60 min after, NFP/CPI 15 min / 30 min.
+- **Exits always pass.** Nothing is flattened before an event (holding through is the strategy's
+  choice; daily strategies hold through events anyway).
+- **Stale calendar**: no successful refresh for `stale_after_s` (36 h) blocks every new entry
+  (`on_stale: block_entries`, default) or only alerts (`warn`). WARNING alert either way; an INFO
+  line (log only) while a blackout is on.
+- `python -m fluyt news [--offline] [--days N]` fetches once and prints the coming events with the
+  symbols each one blocks, in your local time.
 
 ### Replayed prices (no network): `--replay`
 
@@ -173,6 +207,47 @@ python -m fluyt.backtest download --config config/fluyt.fx.yaml --symbols EURUSD
   `max_volume_participation: null` is required (OANDA volume is a tick count); weekends show up as
   "missing bars" warnings. Live strategy warm-up from OANDA candles is not implemented yet
   (`warmup_bars: 0`).
+
+## MetaTrader 5: forex, gold, oil, indices, stock CFDs (`fluyt/brokers/mt5`, `fluyt/feeds/mt5.py`)
+
+One MT5 account covers forex, metals, oil, index and stock CFDs. Windows only: the official
+`MetaTrader5` package drives a running MT5 terminal on the same machine.
+
+```bash
+pip install -e .[mt5]                       # Windows
+set MT5_DEMO_LOGIN=12345678                 # account number
+set MT5_DEMO_PASSWORD=...
+set MT5_DEMO_SERVER=Broker-Demo             # server name exactly as shown in the terminal
+python -m fluyt check --config config/fluyt.mt5.yaml --broker mt5
+python -m fluyt run   --config config/fluyt.mt5.yaml --broker mt5 --test-order EURUSD:buy:1000 --max-notional 1500 --round-trip --exit-after-test
+```
+
+| env var | needed for |
+|---|---|
+| `MT5_DEMO_LOGIN`, `MT5_DEMO_PASSWORD`, `MT5_DEMO_SERVER` | paper config: price feed (also with `--broker sim`) and `--broker mt5` |
+| `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER` | live only (`mode: live` + `live_confirmed: true` + `--confirm-live`) |
+| `MT5_TERMINAL_PATH` | optional: path to `terminal64.exe` |
+
+- **Account checks at connect (fail closed):** the logged-in account must be the configured login and
+  server, a DEMO account for paper and a REAL one for live, a NETTING account (hedging is refused:
+  there a sell opens a second position instead of reducing the first), in the base currency (no cent
+  accounts), with automated trading allowed and "Algo Trading" on in the terminal. Each symbol's
+  profit currency must equal the instrument's `quote_ccy`.
+- **One terminal session, one worker thread:** feed and adapter share it; every call has a deadline.
+  A call still queued when its deadline passes never runs (so a late order can never go out); a call
+  that started but did not finish is an unknown outcome and is reconciled from history.
+- **Orders:** one market deal per order (FOK when the symbol allows it, else IOC), tagged with the
+  `mt5.magic` number and the client id as comment (hashed when longer than 31 chars). LIMIT orders
+  (the manual test order) are marketable deals capped by the limit; on market-execution symbols the
+  server may fill slightly past it (`mt5_limit_breached` is logged). Quantity is in base units and
+  converted to lots with the contract size, rounded DOWN. The minimum is usually 0.01 lot: 1,000 EUR
+  on EURUSD, 1 oz on XAUUSD, hence `--max-notional 1500` for the test order.
+- **Positions:** the reconciler compares MT5 net positions with the risk gate in BOTH directions
+  (shorts included). Anything else on the bot's symbols in that account, such as a manual trade,
+  trips the kill switch. Use a separate account for manual trading.
+- **Not covered yet:** overnight swaps are not booked in the day P&L; index/oil daily breaks are not
+  in the market-hours calendar; no MT5 history download for backtests; never tested against a real
+  terminal (only an in-memory stand-in).
 
 ## Executor (`fluyt/execution`)
 

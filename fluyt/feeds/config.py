@@ -70,6 +70,18 @@ class OandaFeedConfig(_Strict):
     max_line_bytes: int = Field(default=1 << 16, gt=0)
 
 
+class Mt5FeedConfig(_Strict):
+    """MetaTrader 5 prices, polled from the local terminal (the Python API has no push). A price
+    is published when the terminal's tick changes; an unchanged tick is re-published with the
+    receive time (the terminal answered, so the price is current) until it is restamp_max_age_s
+    old, then it goes stale (orders rejected). Nothing is published while the terminal reports
+    no connection to the broker's trade server."""
+
+    poll_interval_s: float = Field(default=0.25, gt=0)
+    call_timeout_s: float = Field(default=2.0, gt=0)  # one poll; slower -> reconnect
+    restamp_max_age_s: float = Field(default=120.0, gt=0)
+
+
 class ReplayConfig(_Strict):
     """Replay feed (fluyt.feeds.replay): quotes from a CSV instead of the venue feeds, for
     end-to-end runs without network. Paper + --broker sim only (refused otherwise). Each time
@@ -95,6 +107,7 @@ class FeedsConfig(_Strict):
     fx: dict[str, FxRateConfig] = {}  # quote currency -> rate source
     binance: BinanceFeedConfig = BinanceFeedConfig()
     oanda: OandaFeedConfig = OandaFeedConfig()
+    mt5: Mt5FeedConfig = Mt5FeedConfig()
     # Stale alerts for a symbol whose market (Instrument.hours) is closed are suppressed; this long
     # after a reopen it still counts as closed, so the first prices have time to arrive.
     market_open_grace_s: float = Field(default=600.0, ge=0)
