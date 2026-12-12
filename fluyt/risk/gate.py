@@ -14,10 +14,27 @@ Lifecycle the executor must follow:
     broker reconciliation                   -> gate.sync_positions(positions)
     trading-day rollover                    -> gate.reset_day(now, day)   (runtime, journaled)
     restart                                 -> restore_state() + journal replay (reconcile.py)
+
+Quote-currency P&L (quote_pnl_symbols, e.g. USD/JPY, AUD/JPY): all limits and notionals stay in
+base currency, but P&L is computed in the instrument's QUOTE currency and converted at the current
+rate: realized = (exit_q - avg_q) x qty x rate at the fill, unrealized = (mark_q - avg_q) x qty x
+latest rate. Valuing only the base leg would read USD/JPY P&L as zero and miss the yen move on
+AUD/JPY. Fills for these symbols must carry quote_price (else ValueError -> kill switch); marks
+carry it via update_price(..., quote_price) from the price book.
+
+Entry guards (never block a reducing order, never make the gate `halted`):
+  reduce-only       config reduce_only, risk.reduce_only_file present, or set_reduce_only()
+  exit cooldown     no new entry in a symbol for cooldown_after_exit_s after its position closed
+  loss-streak pause no new entry anywhere for loss_streak_pause_s after max_consecutive_losses
+                    losing round trips in a row (fees included)
+Cooldown and streak are driven by fill timestamps, so journal replay rebuilds them exactly and
+export_state carries them across compaction. Order times (rate limits) come back the same way
+from the journal's intent records (note_order).
 """
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -46,6 +63,10 @@ class Code:
     DUPLICATE = "duplicate"
     CONFLICT = "conflict"
     RATE_LIMIT = "rate_limit"
+    STRATEGY_RATE_LIMIT = "strategy_rate_limit"
+    REDUCE_ONLY = "reduce_only"
+    COOLDOWN = "cooldown"
+    LOSS_STREAK = "loss_streak_pause"
     PRICE_DEVIATION = "price_deviation"
     ORDER_SIZE = "max_order_notional"
     ASSET_LIMIT = "max_position_asset"
@@ -72,14 +93,25 @@ class _Pending:
 
 
 class RiskGate:
-    def __init__(self, config: RiskConfig, kill_switch: KillSwitch | None = None) -> None:
+    def __init__(self, config: RiskConfig, kill_switch: KillSwitch | None = None,
+                 quote_pnl_symbols: Iterable[str] = ()) -> None:
         self.cfg = config
+        self.quote_pnl_symbols = frozenset(quote_pnl_symbols)
+        self._qavg: dict[str, Decimal] = {}  # quote-ccy average entry, quote_pnl_symbols only
+        self._qmarks: dict[str, tuple[Decimal, Decimal, float]] = {}  # quote mark, quote->base rate, ts
         self.kill_switch = kill_switch or KillSwitch(config.kill_switch_file)
         self.positions: dict[str, Position] = {}
         self._pending: dict[str, _Pending] = {}
         self._approved_ids: set[str] = set()
         self._recent: deque[tuple[float, str, Side, Decimal, Decimal | None]] = deque()
         self._order_times: deque[float] = deque()
+        self._strategy_times: dict[str, deque[float]] = {}
+        self._reduce_only: str | None = "config reduce_only: true" if config.reduce_only else None
+        self._cooldown_until: dict[str, float] = {}  # symbol -> epoch s (exit cooldown)
+        self._trade_pnl: dict[str, Decimal] = {}  # symbol -> realized P&L of the open round trip
+        self.loss_streak = 0  # consecutive losing round trips
+        self._paused_until = 0.0
+        self._pause_note = ""
         self._marks: dict[str, tuple[Decimal, float]] = {}
         self.realized_today: Decimal = ZERO
         self._sod_unrealized: Decimal = ZERO
@@ -100,6 +132,36 @@ class RiskGate:
     def daily_loss_hit(self) -> bool:
         return self._daily_halt is not None
 
+    @property
+    def reduce_only_reason(self) -> str | None:
+        """Why only reducing orders may pass right now, or None. Stats the file each call."""
+        if self._reduce_only is not None:
+            return self._reduce_only
+        f = self.cfg.reduce_only_file
+        return f"reduce-only file {f}" if f is not None and f.exists() else None
+
+    def set_reduce_only(self, reason: str | None) -> None:
+        """Turn in-process reduce-only on (reason) or off (None). Does not delete the file and
+        cannot override config reduce_only: true."""
+        if reason is None and self.cfg.reduce_only:
+            return
+        self._reduce_only = reason
+
+    def pause_reason(self, now: float) -> str | None:
+        """Loss-streak pause in force at `now`, or None."""
+        if now < self._paused_until:
+            return f"{self._pause_note}; new entries paused for {self._paused_until - now:.0f}s more"
+        return None
+
+    def cooldown_left(self, symbol: str, now: float) -> float:
+        return max(0.0, self._cooldown_until.get(symbol, 0.0) - now)
+
+    def note_order(self, strategy_id: str, ts: float) -> None:
+        """Count an order sent at ts toward the rate limits (approvals; journal replay)."""
+        self._order_times.append(ts)
+        if strategy_id != FLATTEN_STRATEGY:
+            self._strategy_times.setdefault(strategy_id, deque()).append(ts)
+
     def _mark(self, symbol: str) -> Decimal | None:
         m = self._marks.get(symbol)
         if m is not None:
@@ -114,6 +176,11 @@ class RiskGate:
     def unrealized(self) -> Decimal:
         total = ZERO
         for p in self.positions.values():
+            if p.symbol in self.quote_pnl_symbols:
+                qm, qa = self._qmarks.get(p.symbol), self._qavg.get(p.symbol)
+                if p.qty and qm is not None and qa is not None:  # no quote mark yet: 0, like below
+                    total += (qm[0] - qa) * p.qty * qm[1]
+                continue
             m = self._mark(p.symbol)
             if p.qty and m is not None:
                 total += (m - p.avg_price) * p.qty
@@ -140,12 +207,18 @@ class RiskGate:
 
     # ---------- events ----------
 
-    def update_price(self, symbol: str, price: Decimal, ts: float) -> None:
+    def update_price(self, symbol: str, price: Decimal, ts: float,
+                     quote_price: Decimal | None = None) -> None:
         if not _valid_num(price):
             return
         prev = self._marks.get(symbol)
         if prev is None or ts >= prev[1]:
             self._marks[symbol] = (price, ts)
+        if symbol in self.quote_pnl_symbols and _valid_num(quote_price):
+            assert quote_price is not None
+            qprev = self._qmarks.get(symbol)
+            if qprev is None or ts >= qprev[2]:
+                self._qmarks[symbol] = (quote_price, price / quote_price, ts)
         self._check_daily_loss()
 
     def on_fill(self, fill: Fill, order_done: bool = True) -> None:
@@ -157,27 +230,50 @@ class RiskGate:
             isinstance(fill.fee, Decimal) and fill.fee.is_finite()
         ):
             raise ValueError(f"malformed fill: {fill!r}")
+        qt = fill.symbol in self.quote_pnl_symbols
+        qp, rate = ZERO, ZERO
+        if qt:
+            if not _valid_num(fill.quote_price):
+                raise ValueError(f"fill for {fill.symbol} needs quote_price (quote-currency P&L): {fill!r}")
+            assert fill.quote_price is not None
+            qp, rate = fill.quote_price, fill.price / fill.quote_price
         pos = self.positions.get(fill.symbol)
         if pos is None:
             pos = self.positions[fill.symbol] = Position(fill.symbol, fill.asset_class)
+        old_qty, realized_before = pos.qty, self.realized_today
         delta = fill.side.sign * fill.qty
         if pos.qty == 0 or (pos.qty > 0) == (delta > 0):
             new_qty = pos.qty + delta
             pos.avg_price = (pos.avg_price * abs(pos.qty) + fill.price * fill.qty) / abs(new_qty)
+            if qt:
+                self._qavg[fill.symbol] = (self._qavg.get(fill.symbol, ZERO) * abs(pos.qty)
+                                           + qp * fill.qty) / abs(new_qty)
             pos.qty = new_qty
         else:
             closed = min(abs(delta), abs(pos.qty))
             direction = 1 if pos.qty > 0 else -1
-            self.realized_today += (fill.price - pos.avg_price) * closed * direction
+            if qt:
+                qa = self._qavg.get(fill.symbol)
+                if qa is None:  # position without a quote-ccy entry (cannot happen via on_fill)
+                    raise ValueError(f"{fill.symbol}: no quote-currency entry price to compute P&L")
+                self.realized_today += (qp - qa) * closed * direction * rate
+            else:
+                self.realized_today += (fill.price - pos.avg_price) * closed * direction
             new_qty = pos.qty + delta
             if new_qty == 0:
                 pos.avg_price = ZERO
+                self._qavg.pop(fill.symbol, None)
             elif (new_qty > 0) != (pos.qty > 0):  # flipped through zero
                 pos.avg_price = fill.price
+                if qt:
+                    self._qavg[fill.symbol] = qp
             pos.qty = new_qty
         self.realized_today -= fill.fee
+        self._track_trade(fill.symbol, old_qty, pos.qty, self.realized_today - realized_before, fill.ts)
         if fill.symbol not in self._marks:
             self._marks[fill.symbol] = (fill.price, fill.ts)
+        if qt and fill.symbol not in self._qmarks:
+            self._qmarks[fill.symbol] = (qp, rate, fill.ts)
         p = self._pending.get(fill.client_order_id)
         if p is not None:
             p.remaining -= fill.qty
@@ -185,11 +281,39 @@ class RiskGate:
                 del self._pending[fill.client_order_id]
         self._check_daily_loss()
 
+    def _track_trade(self, symbol: str, old: Decimal, new: Decimal, pnl: Decimal, ts: float) -> None:
+        """Round-trip bookkeeping for the exit cooldown and the loss-streak pause."""
+        self._trade_pnl[symbol] = self._trade_pnl.get(symbol, ZERO) + pnl
+        if old == 0 or (new != 0 and (new > 0) == (old > 0)):
+            return  # opened or still the same round trip
+        trade = self._trade_pnl.pop(symbol)
+        if new != 0:  # flipped through zero: the rest starts a new round trip
+            self._trade_pnl[symbol] = ZERO
+        cfg = self.cfg
+        if cfg.cooldown_after_exit_s:
+            self._cooldown_until[symbol] = max(self._cooldown_until.get(symbol, 0.0),
+                                               ts + cfg.cooldown_after_exit_s)
+        if trade >= 0:
+            self.loss_streak = 0
+            return
+        self.loss_streak += 1
+        if cfg.max_consecutive_losses and self.loss_streak >= cfg.max_consecutive_losses:
+            if ts + cfg.loss_streak_pause_s > self._paused_until:
+                self._paused_until = ts + cfg.loss_streak_pause_s
+                self._pause_note = f"{self.loss_streak} losing trades in a row (last {symbol} {trade})"
+            self.loss_streak = 0
+
     def on_reject_or_cancel(self, order: Order) -> None:
         self._pending.pop(order.client_order_id, None)
 
     def sync_positions(self, positions: list[Position]) -> None:
-        """Replace tracked positions with the broker's view (source of truth)."""
+        """Replace tracked positions with the broker's view (source of truth). Quote-currency
+        entry prices are kept only for symbols whose quantity did not change."""
+        old = self.positions
+        self._qavg = {s: a for s, a in self._qavg.items()
+                      if any(p.symbol == s and s in old and p.qty == old[s].qty for p in positions)}
+        self._trade_pnl = {s: v for s, v in self._trade_pnl.items()
+                           if any(p.symbol == s and s in old and p.qty == old[s].qty for p in positions)}
         self.positions = {
             p.symbol: Position(p.symbol, p.asset_class, p.qty, p.avg_price) for p in positions if p.qty != 0
         }
@@ -211,8 +335,15 @@ class RiskGate:
         not (in-flight orders are reconciled with the broker instead)."""
         return {"day": self.day, "realized_today": str(self.realized_today),
                 "sod_unrealized": str(self._sod_unrealized),
+                "cooldowns": dict(self._cooldown_until), "loss_streak": self.loss_streak,
+                "paused_until": self._paused_until, "pause_note": self._pause_note,
+                "trade_pnl": {s: str(v) for s, v in self._trade_pnl.items()},
+                "order_times": list(self._order_times)[-self.cfg.max_orders_per_minute:],
+                "strategy_times": {k: list(v) for k, v in self._strategy_times.items() if v},
                 "positions": [{"symbol": p.symbol, "ac": p.asset_class.value, "qty": str(p.qty),
-                               "avg": str(p.avg_price)} for p in self.positions.values() if p.qty]}
+                               "avg": str(p.avg_price),
+                               **({"qavg": str(self._qavg[p.symbol])} if p.symbol in self._qavg else {})}
+                              for p in self.positions.values() if p.qty]}
 
     def restore_state(self, st: dict[str, object]) -> None:
         """Inverse of export_state. Only at startup, before any order. Re-derives the daily halt."""
@@ -220,10 +351,29 @@ class RiskGate:
         assert isinstance(rows, list)
         self.positions = {r["symbol"]: Position(r["symbol"], AssetClass(r["ac"]), Decimal(r["qty"]),
                                                 Decimal(r["avg"])) for r in rows}
+        self._qavg = {r["symbol"]: Decimal(r["qavg"]) for r in rows if r.get("qavg") is not None}
+        missing = sorted(s for s in self.positions if s in self.quote_pnl_symbols and s not in self._qavg)
+        if missing:  # e.g. a snapshot from before quote-currency P&L: cannot value it, refuse
+            raise ValueError(f"saved positions lack a quote-currency entry price: {missing}")
         self.realized_today = Decimal(str(st.get("realized_today", "0")))
         self._sod_unrealized = Decimal(str(st.get("sod_unrealized", "0")))
         day = st.get("day")
         self.day = None if day is None else str(day)
+        cd = st.get("cooldowns") or {}
+        assert isinstance(cd, dict)
+        self._cooldown_until = {str(k): float(v) for k, v in cd.items()}
+        self.loss_streak = int(st.get("loss_streak", 0))  # type: ignore[call-overload]
+        self._paused_until = float(st.get("paused_until", 0.0))  # type: ignore[arg-type]
+        self._pause_note = str(st.get("pause_note", ""))
+        tp = st.get("trade_pnl") or {}
+        assert isinstance(tp, dict)
+        self._trade_pnl = {str(k): Decimal(str(v)) for k, v in tp.items()}
+        ot = st.get("order_times") or []
+        assert isinstance(ot, list)
+        self._order_times = deque(float(t) for t in ot)
+        stt = st.get("strategy_times") or {}
+        assert isinstance(stt, dict)
+        self._strategy_times = {str(k): deque(float(t) for t in v) for k, v in stt.items()}
         self._daily_halt = None
         self._check_daily_loss()
 
@@ -300,6 +450,18 @@ class RiskGate:
         if self._daily_halt is not None and not reducing:
             return _reject(Code.DAILY_LOSS, self._daily_halt)
 
+        # Entry guards: reduce-only, loss-streak pause, per-symbol exit cooldown.
+        if not reducing:
+            ro = self.reduce_only_reason
+            if ro is not None:
+                return _reject(Code.REDUCE_ONLY, f"reduce-only: {ro}")
+            pr = self.pause_reason(now)
+            if pr is not None:
+                return _reject(Code.LOSS_STREAK, pr)
+            left = self.cooldown_left(o.symbol, now)
+            if left > 0:
+                return _reject(Code.COOLDOWN, f"{o.symbol} exit cooldown: {left:.0f}s left")
+
         # Duplicates / conflicts.
         if o.client_order_id in self._approved_ids:
             return _reject(Code.DUPLICATE, f"client_order_id {o.client_order_id} already used")
@@ -314,6 +476,11 @@ class RiskGate:
         # Runaway-loop guard.
         if len(self._order_times) >= cfg.max_orders_per_minute:
             return _reject(Code.RATE_LIMIT, f">= {cfg.max_orders_per_minute} orders in last 60s")
+        if o.strategy_id != FLATTEN_STRATEGY:
+            lim = cfg.strategy_rate_limit(o.strategy_id)
+            if len(self._strategy_times.get(o.strategy_id, ())) >= lim:
+                return _reject(Code.STRATEGY_RATE_LIMIT,
+                               f"strategy {o.strategy_id}: >= {lim} orders in last 60s")
 
         # Limit price sanity vs mark.
         if o.limit_price is not None:
@@ -327,8 +494,9 @@ class RiskGate:
         # Size and exposure limits (conservative price: worst of mark/limit).
         px = max(mark, o.limit_price) if o.limit_price is not None else mark
         notional = o.qty * px
-        if notional > cfg.max_order_notional:
-            return _reject(Code.ORDER_SIZE, f"order notional {notional} > {cfg.max_order_notional}")
+        cap = cfg.order_limit(o.symbol)
+        if notional > cap:
+            return _reject(Code.ORDER_SIZE, f"order notional {notional} > {cap}")
         asset_n = abs(new) * px
         if asset_n > cfg.asset_limit(o.symbol):
             return _reject(Code.ASSET_LIMIT, f"{o.symbol} notional {asset_n} > {cfg.asset_limit(o.symbol)}")
@@ -372,9 +540,15 @@ class RiskGate:
             self._recent.popleft()
         while self._order_times and now - self._order_times[0] >= 60.0:
             self._order_times.popleft()
+        for sid in list(self._strategy_times):
+            q = self._strategy_times[sid]
+            while q and now - q[0] >= 60.0:
+                q.popleft()
+            if not q:
+                del self._strategy_times[sid]
 
     def _reserve(self, o: Order, now: float) -> None:
         self._pending[o.client_order_id] = _Pending(o, o.qty)
         self._approved_ids.add(o.client_order_id)
         self._recent.append((now, o.symbol, o.side, o.qty, o.limit_price))
-        self._order_times.append(now)
+        self.note_order(o.strategy_id, now)

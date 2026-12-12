@@ -19,7 +19,8 @@ from fluyt.instruments import Instrument
 class PriceSink(Protocol):
     """fluyt.risk.RiskGate satisfies this. price is in account base currency."""
 
-    def update_price(self, symbol: str, price: Decimal, ts: float) -> None: ...
+    def update_price(self, symbol: str, price: Decimal, ts: float,
+                     quote_price: Decimal | None = None) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +111,7 @@ class PriceBook:
         if ccy in self._fx_down:
             self._fx_down.discard(ccy)
             self._emit(FeedEvent(self._clock(), "fx", FeedEventKind.FX_RECOVERED, ccy, f"rate {rate}"))
+        qmid = (bid + ask) / 2  # quote currency
         bid, ask = bid * rate, ask * rate
         mid = (bid + ask) / 2
         prev = self._quotes.get(sym)
@@ -126,10 +128,10 @@ class PriceBook:
                 if n < self.cfg.jump_confirm_ticks:
                     return
         self._jumps.pop(sym, None)
-        self._quotes[sym] = Quote(mid, ts)
+        self._quotes[sym] = Quote(mid, ts, qmid)
         if self._gate is not None:
             try:
-                self._gate.update_price(sym, mid, ts)
+                self._gate.update_price(sym, mid, ts, qmid)
             except Exception as e:  # noqa: BLE001
                 self._emit(FeedEvent(self._clock(), "book", FeedEventKind.ERROR, sym, f"gate.update_price: {e!r}"))
         tick = Tick(sym, mid, bid, ask, ts)

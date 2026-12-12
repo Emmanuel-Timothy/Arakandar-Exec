@@ -34,7 +34,9 @@ def test_roundtrip_intent_fill_done(tmp_path):
     st = OrderJournal(tmp_path / "j.jsonl").load()
     assert list(st.ids) == ["a1", "b1"]
     assert list(st.open) == ["b1"] and st.open["b1"].order == b and st.open["b1"].ts == T0 + 1
-    assert st.events[0]["t"] == "fill" and st.events[0]["fill"]["price"] == "101.5"
+    fills = [e for e in st.events if e["t"] == "fill"]
+    assert fills[0]["fill"]["price"] == "101.5"
+    assert [e["t"] for e in st.events if e["t"] == "intent"]  # intents feed the rate limits
 
 
 def test_open_orders_tracked_in_memory(tmp_path):
@@ -86,7 +88,7 @@ def test_compact_keeps_ids_open_orders_and_gate_state(tmp_path):
     assert list(st2.ids) == ["done1", "open1", "after"]
     assert set(st2.open) == {"open1", "after"}
     assert st2.gate["realized_today"] == "-3" and st2.last_day == "2026-12-12"
-    assert st2.events == []
+    assert [e["t"] for e in st2.events] == ["intent"]  # only the post-snapshot intent
 
 
 def test_second_instance_is_locked_out(tmp_path):

@@ -33,8 +33,9 @@ class PaperBroker:
                 order.side is Side.SELL and px < order.limit_price
             ):
                 raise BrokerError("limit not marketable (IOC)")
+        qpx = None if q.quote_price is None else q.quote_price * px / q.price  # same slippage
         fill = Fill(order.client_order_id, order.symbol, order.asset_class, order.side, order.qty,
-                    px, abs(px * order.qty * self._fee), q.ts)
+                    px, abs(px * order.qty * self._fee), q.ts, qpx)
         self._fills[order.client_order_id] = fill
         return fill
 

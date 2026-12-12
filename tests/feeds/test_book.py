@@ -124,3 +124,21 @@ def test_subscriber_drops_oldest_when_full():
 def test_venue_symbols_include_fx_refs():
     book, *_ = mk()
     assert book.venue_symbols("binance") == {"BTCUSDT", "USDCUSDT"}
+
+
+def test_book_passes_quote_currency_price_to_gate_and_quote():
+    from fluyt.feeds.book import PriceBook
+    from fluyt.feeds.config import FeedsConfig, FxRateConfig
+    from fluyt.feeds.fx import FxRates
+    from fluyt.instruments import Instrument
+    from tests.feeds.conftest import Clock, Gate
+    clock, gate = Clock(), Gate()
+    calls: list = []
+    gate.update_price = lambda *a: calls.append(a)  # type: ignore[method-assign]
+    fx = FxRates("USD", {"JPY": FxRateConfig(fixed_rate=D("0.0066"))}, clock)
+    ins = {"AUDJPY": Instrument(venue="oanda", venue_symbol="AUD_JPY", base_asset="AUD", quote_ccy="JPY")}
+    book = PriceBook(ins, fx, FeedsConfig(), gate, None, clock)
+    book.on_quote("oanda", "AUD_JPY", D("99.9"), D("100.1"), clock.t)
+    assert calls == [("AUDJPY", D("0.66"), clock.t, D("100.0"))]
+    q = book.latest("AUDJPY")
+    assert q is not None and q.quote_price == D("100.0") and q.price == D("0.66")

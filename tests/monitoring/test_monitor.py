@@ -279,3 +279,21 @@ def test_market_closed_event_clears_stale_alert():
         assert h.sink.titles() == ["Stale data: EURUSD on oanda", "RESOLVED: Stale data: EURUSD on oanda",
                                    "Market closed: EURUSD"]
     run(t)
+
+
+def test_entry_guard_alerts_fire_and_resolve():
+    async def fn(h):
+        assert not any("REDUCE-ONLY" in t or "STREAK" in t for t in await h.step())  # fake gate lacks them
+        h.gate.reduce_only_reason = None
+        h.gate.pause_reason = lambda now: None
+        assert not any("REDUCE-ONLY" in t for t in await h.step())
+        h.gate.reduce_only_reason = "reduce-only file x"
+        h.gate.pause_reason = lambda now: "3 losing trades in a row"
+        titles = await h.step()
+        assert any("REDUCE-ONLY" in t for t in titles) and any("LOSING STREAK" in t for t in titles)
+        h.gate.reduce_only_reason = None
+        h.gate.pause_reason = lambda now: None
+        titles = await h.step()
+        assert "RESOLVED: REDUCE-ONLY: new entries blocked" in titles
+        assert "RESOLVED: LOSING STREAK: new entries paused" in titles
+    run(fn)

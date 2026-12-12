@@ -15,6 +15,8 @@ python -m fluyt run                                   # sim broker: simulated fi
 python -m fluyt run --broker binance                  # Binance SPOT TESTNET (paper config)
 python -m fluyt run --broker binance --test-order BTCUSD:buy:0.0001 --round-trip --exit-after-test
 python -m fluyt kill "reason"                         # from another terminal: halt all trading
+python -m fluyt reduce-only "reason"                  # exits only, no new entries (--off to lift)
+python -m fluyt run --reduce-only                     # start in reduce-only mode
 ```
 
 Forex/metals on OANDA: see [Forex and metals on OANDA](#forex-and-metals-on-oanda-fluytbrokersoanda-fluytfeedsoandapy).
@@ -79,9 +81,32 @@ closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead.
   its alerts at Telegram, and you hear about crashes, hangs and lost connectivity that the
   in-process Telegram alerts cannot report.
 
+### Entry guards (risk gate)
+
+Four checks that only ever block orders that open or grow a position. Orders that shrink one
+(exits, stop-losses, flatten) always pass them, and none of them makes the gate "halted", so they
+never trigger flatten-on-halt.
+- **Reduce-only** (`risk.reduce_only`, `risk.reduce_only_file`): only orders that shrink a
+  position pass; no new entries, no adding, no flips. `python -m fluyt reduce-only` creates the
+  file and a running Fluyt obeys it on the next order; `--off` deletes it. `run --reduce-only` or
+  `reduce_only: true` keep it on for the whole run. Alert while on.
+- **Exit cooldown** (`cooldown_after_exit_s`, default 60): after a symbol's position closes or
+  flips, no new entry in that symbol for this long.
+- **Losing-streak pause** (`max_consecutive_losses` default 3, `loss_streak_pause_s` default
+  3600): a round trip (flat to flat, partial exits included, fees counted) that loses money adds one
+  to the streak, anything else resets it. At the limit every new entry pauses. Alert while paused.
+- **Single-order cap**: `max_order_notional` (all symbols), tightened by
+  `max_order_notional_per_class` and a symbol's own `max_order_notional`; the smallest wins.
+- **Rate limits**: `max_orders_per_minute` (everything) and `max_orders_per_minute_per_strategy`
+  (default 30, overrides in `strategy_max_orders_per_minute`; the risk flatten is exempt).
+
+Cooldowns and the streak are computed from fill timestamps, so restarts rebuild them from the
+journal; recent order times come back from its intent records, so a crash-and-restart loop cannot
+reset the rate limits.
+
 ## Forex and metals on OANDA (`fluyt/brokers/oanda`, `fluyt/feeds/oanda.py`)
 
-Separate config: `config/fluyt.fx.example.yaml` (EUR/USD, GBP/USD, AUD/USD, XAU/USD, XAG/USD).
+Separate config: `config/fluyt.fx.example.yaml` (EUR/USD, GBP/USD, AUD/USD, USD/JPY, AUD/JPY, XAU/USD, XAG/USD).
 
 ```bash
 cp config/fluyt.fx.example.yaml config/fluyt.fx.yaml
@@ -113,12 +138,16 @@ python -m fluyt.backtest download --config config/fluyt.fx.yaml --symbols EURUSD
 - **Market hours** (`Instrument.hours`: `24x7` | `fx` | `metals`, see `fluyt/markets.py`): while a
   session is closed, stale-price alerts are paused (one info note if a position is held over the
   weekend: gap risk). Holidays are not modelled.
-- **JPY-quoted pairs (USD/JPY, AUD/JPY) are backtest-only for now.** The risk gate values a position
-  as base-asset qty x price in USD. For a pair quoted in a floating foreign currency that ignores the
-  quote leg: USD/JPY P&L would always read zero and AUD/JPY would miss the JPY move on the whole
-  notional, so the daily loss limit would be blind. `python -m fluyt` refuses such instruments (and
-  the OANDA adapter refuses their orders) until the gate tracks quote-currency P&L. Backtests convert
-  JPY at one fixed `backtest.fx_rates.JPY` (set it near the period average).
+- **JPY-quoted pairs (USD/JPY, AUD/JPY): quote-currency P&L.** The risk gate normally values a
+  position as base-asset qty x price in USD, which ignores the quote leg (USD/JPY P&L would always
+  read zero). For instruments quoted in a floating currency (`quote_pnl_symbols`: quote currency not
+  the base and not a peg, i.e. no `fixed_rate` and `max_deviation_pct` > 2) the gate keeps the entry
+  price in yen and books realized = (exit - entry) JPY x qty x rate at the fill, unrealized =
+  (mark - entry) JPY x qty x latest rate. Limits and notionals stay in USD. Fills must carry
+  `Fill.quote_price` (OANDA and sim do; `--broker binance` is refused for such configs); a fill
+  without it trips the kill switch. The yen entry price is journaled, so restarts keep it. The JPY
+  rate comes live from the USD_JPY stream; when stale, JPY pairs go stale and orders are rejected.
+  Backtests convert JPY at one fixed `backtest.fx_rates.JPY`.
 - **Forex backtests**: mid candles, so set `fee_bps: 0` and `slippage_bps` to about half the spread;
   `max_volume_participation: null` is required (OANDA volume is a tick count); weekends show up as
   "missing bars" warnings. Live strategy warm-up from OANDA candles is not implemented yet

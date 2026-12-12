@@ -13,7 +13,9 @@ import httpx
 import pytest
 import yaml
 
-from fluyt.__main__ import EXIT_OK, EXIT_REFUSED, EXIT_TEST_FAILED, build_parser, cmd_kill, main, run
+from fluyt.__main__ import (
+    EXIT_OK, EXIT_REFUSED, EXIT_TEST_FAILED, build_parser, cmd_kill, cmd_reduce_only, main, run,
+)
 from fluyt.brokers.binance import TESTNET_URL
 from fluyt.config import AppConfig, load_config
 from fluyt.execution import ExecStatus
@@ -33,6 +35,7 @@ KEYS = {"BINANCE_TESTNET_API_KEY": "k" * 16, "BINANCE_TESTNET_API_SECRET": "s" *
 def cfg_dict(tmp: Path, **over: Any) -> dict[str, Any]:
     raw = yaml.safe_load(EXAMPLE.read_text())
     raw["risk"]["kill_switch_file"] = str(tmp / "KILL")
+    raw["risk"]["reduce_only_file"] = str(tmp / "REDUCE_ONLY")
     raw["executor"]["log_path"] = str(tmp / "exec.jsonl")
     raw["executor"]["journal_path"] = str(tmp / "orders.jsonl")
     raw["executor"]["kill_poll_s"] = 0.01
@@ -340,3 +343,38 @@ def test_run_refuses_bad_strategy_config(tmp_path):
     rt = mk_rt(tmp_path, app=app)
     with pytest.raises(StartupError, match="strategies"):
         asyncio.run(run(app, build_parser().parse_args(["run"]), runtime=rt))
+
+
+def test_reduce_only_command_blocks_entries_in_running_runtime(tmp_path):
+    rt = mk_rt(tmp_path)
+    buy = ManualOrderSpec("BTCUSD", Side.BUY, Decimal("0.1"))
+
+    async def go():
+        await rt.start()
+        try:
+            assert await rt.wait_for_price("BTCUSD", 5)
+            assert cmd_reduce_only(rt.app, "test", off=False) == EXIT_OK
+            [blocked] = await place_test_order(rt.app, rt.executor, rt.feeds.book, buy)
+            assert cmd_reduce_only(rt.app, "", off=True) == EXIT_OK
+            [ok] = await place_test_order(rt.app, rt.executor, rt.feeds.book, buy)
+            return blocked, ok
+        finally:
+            await rt.shutdown("test")
+
+    blocked, ok = asyncio.run(go())
+    assert blocked.status is ExecStatus.REJECTED and "reduce-only" in blocked.reason
+    assert ok.status is ExecStatus.FILLED
+    assert not rt.kill.is_tripped
+
+
+def test_reduce_only_command_needs_file(tmp_path, capsys):
+    app = mk_app(tmp_path)
+    app = app.model_copy(update={"risk": app.risk.model_copy(update={"reduce_only_file": None})})
+    assert cmd_reduce_only(app, "x", off=False) == EXIT_REFUSED
+    assert "reduce_only_file" in capsys.readouterr().err
+
+
+def test_run_reduce_only_flag_parses():
+    assert build_parser().parse_args(["run", "--reduce-only"]).reduce_only
+    a = build_parser().parse_args(["reduce-only", "--off"])
+    assert a.cmd == "reduce-only" and a.off

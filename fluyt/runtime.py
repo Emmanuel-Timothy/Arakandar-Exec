@@ -51,23 +51,23 @@ class BrokerKind(StrEnum):
     OANDA = "oanda"
 
 
-# Largest quote->base rate move the risk gate's single-leg P&L may ignore: a quote currency pegged
-# to the base (USDT ~ USD) is fine; a floating one (JPY) is not. See untracked_quote_pnl.
+# Largest quote->base rate move the risk gate's base-leg P&L may ignore: a quote currency pegged
+# to the base (USDT ~ USD) is fine; a floating one (JPY) needs quote-currency P&L.
 PEG_MAX_DEVIATION_PCT = 2
+QUOTE_PNL_BROKERS = frozenset({"sim", "oanda"})  # brokers whose fills carry Fill.quote_price
 
 
-def untracked_quote_pnl(app: AppConfig) -> list[str]:
-    """Instruments whose P&L the risk gate cannot value. The gate values a position as qty of the
-    BASE asset times its price in base currency. For a pair quoted in a floating foreign currency
-    (USD/JPY, AUD/JPY) that ignores the quote leg: USD/JPY P&L would always read zero, AUD/JPY
-    would miss the JPY move on the whole notional. The daily loss limit would be blind there."""
+def quote_pnl_symbols(app: AppConfig) -> list[str]:
+    """Instruments quoted in a floating foreign currency (USD/JPY, AUD/JPY). Valuing only their
+    base leg would read USD/JPY P&L as zero and miss the yen move on AUD/JPY, so the risk gate
+    tracks their P&L in the quote currency (RiskGate quote_pnl_symbols)."""
     out = []
     for sym, ins in app.instruments.items():
         if ins.quote_ccy == app.base_currency:
             continue
         fx = app.feeds.fx.get(ins.quote_ccy)
         if fx is None or (fx.fixed_rate is None and fx.max_deviation_pct > PEG_MAX_DEVIATION_PCT):
-            out.append(f"{sym} (quoted in {ins.quote_ccy})")
+            out.append(sym)
     return sorted(out)
 
 
@@ -80,11 +80,10 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
     if app.risk.kill_switch_file is None:
         raise StartupError("risk.kill_switch_file must be set so the kill switch is reachable "
                            "from outside the process (python -m fluyt kill)")
-    untracked = untracked_quote_pnl(app)
-    if untracked:
-        raise StartupError("risk gate cannot track P&L of instruments quoted in a floating foreign "
-                           f"currency: {', '.join(untracked)}. Remove them from instruments for live/paper "
-                           "runs (backtests are fine)")
+    qsyms = quote_pnl_symbols(app)
+    if qsyms and broker.value not in QUOTE_PNL_BROKERS:
+        raise StartupError(f"--broker {broker.value} does not report quote-currency fill prices, needed "
+                           f"for {', '.join(qsyms)}")
     if app.is_live:
         if broker is BrokerKind.SIM:
             raise StartupError("live config needs a real broker (--broker binance|oanda)")
@@ -134,7 +133,7 @@ class Runtime:
             raise StartupError(f"missing env vars: {', '.join(miss)}")
         self.app, self.broker_kind, self._clock = app, broker, clock
         self.kill = KillSwitch(app.risk.kill_switch_file, persist=app.risk.persist_kill_switch)
-        self.gate = RiskGate(app.risk, self.kill)
+        self.gate = RiskGate(app.risk, self.kill, quote_pnl_symbols=quote_pnl_symbols(app))
         self.journal = OrderJournal(app.executor.journal_path, fsync=app.executor.journal_fsync)
         try:
             self.journal.lock()
