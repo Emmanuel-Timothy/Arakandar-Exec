@@ -127,4 +127,28 @@ backtest:
   http_timeout_s: 10
   http_retries: 5
 
-strategies: {}
+# Strategies. Same rules as config/fluyt.fx-backtest.yaml, scaled DOWN to fit the risk limits above:
+# about 8k USD per pair at full signal, never above max_notional 9000 (< max_order_notional 10000 and
+# max_position_notional_per_asset fx 20000; 5 pairs x 9000 = 45000 < the 50000 fx class cap). A flip
+# is sent as close + open, so the open leg is at most 9000 too.
+# NOT enabled: live warm-up only supports Binance history, so with warmup_bars 0 this needs 253 live
+# daily bars (about a year) before its first trade. Backtest the scaled version with
+#   python -m fluyt.backtest --config config/fluyt.fx.yaml run --strategy fx_trend --start .. --end ..
+strategies:
+  fx_trend:
+    spec: fluyt.strategies:TrendVolTarget
+    params:
+      symbols: [EURUSD, GBPUSD, AUDUSD, USDJPY, AUDJPY]
+      capital: "15000"        # fixed sizing capital, USD (backtest config uses 100000)
+      target_vol: 0.10
+      lookbacks: [21, 63, 252]
+      vol_window: 60
+      bars_per_year: 260
+      long_only: false
+      max_notional: "9000"    # per pair, USD: keeps every order under max_order_notional
+      rebalance_buffer: 0.2
+      lot: "1"
+      strategy_id: tvt
+    enabled: false
+    interval: 1d
+    host_mode: process
