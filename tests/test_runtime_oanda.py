@@ -35,6 +35,9 @@ def fx_dict(tmp: Path) -> dict[str, Any]:
     raw = yaml.safe_load(FX.read_text())
     raw["risk"]["kill_switch_file"] = str(tmp / "KILL")
     raw["executor"]["log_path"] = str(tmp / "exec.jsonl")
+    from fluyt.execution.config import ExecutorConfig
+    if "journal_path" in ExecutorConfig.model_fields:  # order journal (restart safety), when present
+        raw["executor"]["journal_path"] = str(tmp / "orders.jsonl")
     raw["monitoring"]["sinks"] = ["log"]
     return raw
 

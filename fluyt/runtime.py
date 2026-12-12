@@ -118,14 +118,14 @@ class Runtime:
                  clock: Callable[[], float] = time.time) -> None:
         preflight(app, broker, confirm_live=confirm_live)
         env = os.environ if env is None else env
+        if miss := missing_env(app, broker, env):
+            raise StartupError(f"missing env vars: {', '.join(miss)}")
         self.app, self.broker_kind, self._clock = app, broker, clock
         self.kill = KillSwitch(app.risk.kill_switch_file)
         self.gate = RiskGate(app.risk, self.kill)
         # Feeds and monitoring need each other: the monitor reads feed health, feeds emit events
         # to the monitor. The forwarder is bound before any feed task starts.
         self.monitor: Monitor | None = None
-        if miss := missing_env(app, broker, env):
-            raise StartupError(f"missing env vars: {', '.join(miss)}")
         self.feeds = FeedManager(app, self.gate, on_event=self._feed_event, clock=clock, env=env,
                                  **({"connect": feed_connect} if feed_connect else {}))
         try:
