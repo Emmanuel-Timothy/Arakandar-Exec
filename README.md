@@ -17,6 +17,8 @@ python -m fluyt run --broker binance --test-order BTCUSD:buy:0.0001 --round-trip
 python -m fluyt kill "reason"                         # from another terminal: halt all trading
 ```
 
+Forex/metals on OANDA: see [Forex and metals on OANDA](#forex-and-metals-on-oanda-fluytbrokersoanda-fluytfeedsoandapy).
+
 Environment variables (never put these in the config file; they are never logged):
 
 | Variable | When |
@@ -76,6 +78,51 @@ closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead.
   (`/fail` if the executor died). Create a check at healthchecks.io (free) with that period, point
   its alerts at Telegram, and you hear about crashes, hangs and lost connectivity that the
   in-process Telegram alerts cannot report.
+
+## Forex and metals on OANDA (`fluyt/brokers/oanda`, `fluyt/feeds/oanda.py`)
+
+Separate config: `config/fluyt.fx.example.yaml` (EUR/USD, GBP/USD, AUD/USD, XAU/USD, XAG/USD).
+
+```bash
+cp config/fluyt.fx.example.yaml config/fluyt.fx.yaml
+export OANDA_PRACTICE_API_TOKEN=...  OANDA_PRACTICE_ACCOUNT_ID=...   # practice account (fxpractice)
+python -m fluyt check --config config/fluyt.fx.yaml --broker oanda
+python -m fluyt run   --config config/fluyt.fx.yaml --broker oanda --test-order EURUSD:buy:20 --round-trip --exit-after-test
+python -m fluyt.backtest download --config config/fluyt.fx.yaml --symbols EURUSD --interval 1h --start 2025-01-01 --end 2025-12-31
+```
+
+| Variable | When |
+|---|---|
+| `OANDA_PRACTICE_API_TOKEN`, `OANDA_PRACTICE_ACCOUNT_ID` | paper config: price stream (also with `--broker sim`), `--broker oanda`, candle downloads (token only) |
+| `OANDA_API_TOKEN`, `OANDA_ACCOUNT_ID` | live only (`mode: live` + `live_confirmed: true` + `--broker oanda --confirm-live`) |
+
+- **Practice by default.** Hosts are code constants: `api-fxpractice` / `stream-fxpractice` unless the
+  config is live. Practice and live tokens use different variable names, so a live token is never
+  sent to practice. Tokens and account ids are never logged or put in alerts.
+- **Price feed**: one streaming HTTP connection (`/pricing/stream`). Only `tradeable` prices are
+  published; a closed or halted market publishes nothing, so the risk gate rejects orders as stale.
+  OANDA sends a price only when it changes plus a heartbeat every ~5s; the heartbeat re-publishes
+  the last tradeable price with a fresh timestamp (a live stream with no change means the price is
+  unchanged), up to `feeds.oanda.restamp_max_age_s`. That is why FX tick-age limits are 10s.
+- **Orders**: MARKET = FOK, LIMIT = IOC, `positionFill: REDUCE_FIRST` (net position, like the risk
+  gate). `clientExtensions.id` = our client order id; `tag` lets `cancel_all` touch only Fluyt's own
+  orders. Same error contract as Binance: only "definitely not received" (connect failure, 429,
+  local rate cap) is retried; 5xx / timeouts / `CLIENT_ORDER_ID_ALREADY_EXISTS` are reconciled with
+  `GET /orders/@<client id>` and never resubmitted. Units are rounded down to the instrument's
+  precision. Startup refuses if the account currency differs from `base_currency`.
+- **Market hours** (`Instrument.hours`: `24x7` | `fx` | `metals`, see `fluyt/markets.py`): while a
+  session is closed, stale-price alerts are paused (one info note if a position is held over the
+  weekend: gap risk). Holidays are not modelled.
+- **JPY-quoted pairs (USD/JPY, AUD/JPY) are backtest-only for now.** The risk gate values a position
+  as base-asset qty x price in USD. For a pair quoted in a floating foreign currency that ignores the
+  quote leg: USD/JPY P&L would always read zero and AUD/JPY would miss the JPY move on the whole
+  notional, so the daily loss limit would be blind. `python -m fluyt` refuses such instruments (and
+  the OANDA adapter refuses their orders) until the gate tracks quote-currency P&L. Backtests convert
+  JPY at one fixed `backtest.fx_rates.JPY` (set it near the period average).
+- **Forex backtests**: mid candles, so set `fee_bps: 0` and `slippage_bps` to about half the spread;
+  `max_volume_participation: null` is required (OANDA volume is a tick count); weekends show up as
+  "missing bars" warnings. Live strategy warm-up from OANDA candles is not implemented yet
+  (`warmup_bars: 0`).
 
 ## Executor (`fluyt/execution`)
 

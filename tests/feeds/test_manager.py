@@ -140,3 +140,43 @@ def test_events_and_health_drive_monitoring():
     mon.check_all()
     keys = set(mon.alerts.active_keys("feed"))
     assert {"feed:binance:BTCUSD:stale", "feed:fx:fx", "feed_watchdog:binance"} <= keys
+
+
+def _fx_app():
+    from fluyt.config import load_config as lc
+    from pathlib import Path
+    return lc(Path(__file__).resolve().parents[2] / "config" / "fluyt.fx.example.yaml", env={})
+
+
+FX_ENV = {"OANDA_PRACTICE_API_TOKEN": "t", "OANDA_PRACTICE_ACCOUNT_ID": "101-1"}
+
+
+def test_oanda_feed_built_and_needs_env():
+    import pytest as _pt
+    from fluyt.feeds.manager import FeedManager as FM
+    app = _fx_app()
+    fm = FM(app, None, env=FX_ENV)
+    assert set(fm.feeds) == {"oanda"}
+    assert fm.feeds["oanda"].symbols == ["AUD_USD", "EUR_USD", "GBP_USD", "XAG_USD", "XAU_USD"]
+    with _pt.raises(RuntimeError, match="OANDA_PRACTICE_API_TOKEN"):
+        FM(app, None, env={})
+
+
+def test_market_hours_pause_stale_then_reopen():
+    from datetime import datetime
+    from fluyt.feeds.manager import FeedManager as FM
+    from fluyt.markets import NY
+    ev, clock = Events(), Clock()
+    clock.t = datetime(2026, 1, 3, 12, tzinfo=NY).timestamp()  # Saturday
+    fm = FM(_fx_app(), None, on_event=ev, clock=clock, env=FX_ENV)
+    fm.start = lambda: None  # type: ignore[method-assign]
+    fm._started_at = clock.t - 3600
+    fm.check_stale()
+    assert len(ev.kinds(K.MARKET_CLOSED)) == 5 and not ev.kinds(K.SYMBOL_STALE)
+    clock.t = datetime(2026, 1, 4, 17, 5, tzinfo=NY).timestamp()  # FX reopened, inside grace
+    fm.check_stale()
+    assert not ev.kinds(K.MARKET_OPEN)
+    clock.t = datetime(2026, 1, 4, 17, 20, tzinfo=NY).timestamp()  # FX open, metals still closed
+    fm.check_stale()
+    assert sorted(e.symbol for e in ev.kinds(K.MARKET_OPEN)) == ["AUDUSD", "EURUSD", "GBPUSD"]
+    assert sorted(e.symbol for e in ev.kinds(K.SYMBOL_STALE)) == ["AUDUSD", "EURUSD", "GBPUSD"]

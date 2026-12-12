@@ -1,12 +1,14 @@
-"""Download Binance spot klines into the local cache. Public market-data endpoint, no keys.
+"""Download Binance spot klines (public, no keys) or OANDA mid candles (fluyt.backtest.oanda, token
+from env) into the local cache.
 Every request: timeout, retry with jittered backoff on transport errors / 429 / 418 / 5xx."""
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
@@ -14,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from fluyt.backtest.data import DAY_MS, DataError, Kline, KlineCache, day_start_ms, days, interval_s, parse_kline
+from fluyt.backtest.oanda import OandaCandleClient, token_from_env
 
 if TYPE_CHECKING:
     from fluyt.config import AppConfig
@@ -92,24 +95,35 @@ class DownloadSummary:
 async def download(app: AppConfig, symbols: list[str], interval: str, start: date, end: date, *,
                    cache: KlineCache | None = None, client: httpx.AsyncClient | None = None,
                    overwrite: bool = False, now: Callable[[], float] = time.time,
-                   kline_client: BinanceKlineClient | None = None) -> DownloadSummary:
+                   kline_client: BinanceKlineClient | None = None,
+                   oanda_client: OandaCandleClient | None = None,
+                   env: Mapping[str, str] | None = None) -> DownloadSummary:
     """Cache each UTC day in [start, end]. Days not yet finished are never cached (they would be
     incomplete forever). A finished day with fewer klines than expected (outage, listing day) is
     cached as-is; load_bars reports the gaps."""
     cache = cache or KlineCache(app.backtest.data_dir)
     cfg = app.backtest
-    own = client is None and kline_client is None
-    http = client or (httpx.AsyncClient() if kline_client is None else None)
-    kc = kline_client or BinanceKlineClient(http, cfg.binance_data_url,  # type: ignore[arg-type]
+    for sym in symbols:
+        ins = app.instruments.get(sym)
+        if ins is None:
+            raise DataError(f"{sym} not in instruments")
+        if ins.venue not in ("binance", "oanda"):
+            raise DataError(f"{sym}: only binance and oanda downloads are supported, got {ins.venue}")
+    venues = {app.instruments[s].venue for s in symbols}
+    token = token_from_env(os.environ if env is None else env) \
+        if "oanda" in venues and oanda_client is None else ""
+    own = client is None
+    http = client or httpx.AsyncClient()
+    kc = kline_client or BinanceKlineClient(http, cfg.binance_data_url,
                                             timeout_s=cfg.http_timeout_s, retries=cfg.http_retries)
+    oc = oanda_client or (OandaCandleClient(http, cfg.oanda_data_url, token, timeout_s=cfg.http_timeout_s,
+                                            retries=cfg.http_retries) if token else None)
     summary = DownloadSummary()
     try:
         for sym in symbols:
-            ins = app.instruments.get(sym)
-            if ins is None:
-                raise DataError(f"{sym} not in instruments")
-            if ins.venue != "binance":
-                raise DataError(f"{sym}: only binance downloads are supported, got {ins.venue}")
+            ins = app.instruments[sym]
+            fetcher = oc if ins.venue == "oanda" else kc
+            assert fetcher is not None
             for d in days(start, end):
                 tag = f"{ins.venue_symbol} {interval} {d}"
                 lo = day_start_ms(d)
@@ -119,11 +133,11 @@ async def download(app: AppConfig, symbols: list[str], interval: str, start: dat
                 if not overwrite and cache.has(ins.venue, ins.venue_symbol, interval, d):
                     summary.skipped_cached += 1
                     continue
-                rows = await kc.fetch(ins.venue_symbol, interval, lo, lo + DAY_MS)
+                rows = await fetcher.fetch(ins.venue_symbol, interval, lo, lo + DAY_MS)
                 cache.write_day(ins.venue, ins.venue_symbol, interval, d, rows)
                 summary.written.append(f"{tag} ({len(rows)} klines)")
     finally:
-        if own and http is not None:
+        if own:
             await http.aclose()
     return summary
 

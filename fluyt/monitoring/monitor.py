@@ -53,10 +53,12 @@ class Monitor:
                  gate: GateView, prices: PriceSource,
                  feed_health: Callable[[], Mapping[str, Any]] | None = None,
                  max_daily_loss: Decimal | None = None, flatten_on_daily_loss: bool = False,
+                 market_open: Callable[[str, float], bool] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self._cfg, self.alerts, self._kill, self._gate = cfg, alerts, kill_switch, gate
         self._prices, self._feed_health, self._clock = prices, feed_health, clock
         self._max_loss, self._flatten_on_loss = max_daily_loss, flatten_on_daily_loss
+        self._market_open = market_open  # symbol, ts -> session open (None: always open)
         self._q: asyncio.Queue[tuple[str, Any, Any]] = asyncio.Queue(cfg.event_queue_maxsize)
         self.dropped_events = 0
         self._reported_drops = 0
@@ -214,6 +216,12 @@ class Monitor:
             sc(f"{base}:{sym}:stale", False, Alert("", I, ""), "fresh ticks again")
         elif kind == "symbol_stale":
             sc(f"{base}:{sym}:stale", True, Alert("", W, f"Stale data: {sym} on {feed}", detail))
+        elif kind == "market_closed":
+            sc(f"{base}:{sym}:stale", False, Alert("", I, ""), "market closed")
+            a.notify(Alert(f"{base}:{sym}:closed", I, f"Market closed: {sym}",
+                           f"{detail}. No trading until it reopens (orders rejected as stale)."))
+        elif kind == "market_open":
+            a.notify(Alert(f"{base}:{sym}:open", I, f"Market open: {sym}", detail))
         elif kind == "fx_unavailable":
             sc(f"{base}:fx", True, Alert("", C, f"FX conversion unavailable on {feed}",
                                          f"{detail}. Prices cannot be valued in base currency."))
@@ -263,6 +271,13 @@ class Monitor:
             if not p.qty:
                 continue
             held.add(sym)
+            if self._market_open is not None and not self._market_open(sym, now):
+                # Nothing trades, so nothing can move the price until the reopen (gap risk).
+                self.alerts.set_condition(f"price:{sym}", False, Alert("", I, ""), "market closed")
+                self.alerts.notify(Alert(f"closed_held:{sym}", I, f"Holding {sym} while its market is closed",
+                                         f"Position {p.qty}. Price may gap at the reopen."),
+                                   cooldown_s=12 * 3600)
+                continue
             limit = cfg.position_price_stale_s_by_class.get(p.asset_class, cfg.position_price_stale_s)
             q = self._prices.latest(sym)
             age = None if q is None else now - q.ts

@@ -1,11 +1,11 @@
 """Fluyt entry point.
 
-  python -m fluyt check [--broker sim|binance]       validate config + env, no network
-  python -m fluyt run   [--broker sim|binance] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
+  python -m fluyt check [--broker sim|binance|oanda]   validate config + env, no network
+  python -m fluyt run   [--broker sim|binance|oanda] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
   python -m fluyt kill  [reason]                     halt all trading (touches the kill file)
 
-Paper is the default. --broker binance uses the Binance TESTNET unless the config is live, and a
-live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
+Paper is the default. --broker binance uses the Binance TESTNET and --broker oanda the OANDA
+PRACTICE account unless the config is live, and a live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
 `run` starts every `strategies:` entry with enabled: true (orders go through the one executor and
 the risk gate); --no-strategies starts none.
 """
@@ -22,13 +22,12 @@ import time
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 
-from fluyt.brokers.binance.adapter import ENV_LIVE, ENV_TESTNET
 from fluyt.config import AppConfig, load_config
 from fluyt.execution import ExecStatus
 from fluyt.manual import (
     DEFAULT_MAX_NOTIONAL, DEFAULT_SLIPPAGE_PCT, ManualOrderError, ManualOrderSpec, place_test_order,
 )
-from fluyt.runtime import BrokerKind, Runtime, StartupError, preflight
+from fluyt.runtime import BrokerKind, Runtime, StartupError, missing_env, preflight
 from fluyt.strategy.live import StrategySet
 
 log = logging.getLogger("fluyt")
@@ -58,8 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     def broker_args(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--broker", type=BrokerKind, choices=list(BrokerKind), default=BrokerKind.SIM,
-                        help="sim: simulated fills (default). binance: Binance testnet "
-                             "(mainnet only with a live config + --confirm-live)")
+                        help="sim: simulated fills (default). binance: Binance testnet. oanda: OANDA "
+                             "practice account. Real money only with a live config + --confirm-live")
         sp.add_argument("--confirm-live", action="store_true",
                         help="required, on top of the config flags, to start with a LIVE config")
 
@@ -106,13 +105,12 @@ def cmd_kill(app: AppConfig, reason: str) -> int:
 def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
               env: Mapping[str, str]) -> int:
     preflight(app, broker, confirm_live=confirm_live)
-    missing: list[str] = []
-    if broker is BrokerKind.BINANCE:
-        missing += [n for n in (ENV_LIVE if app.is_live else ENV_TESTNET) if not env.get(n)]
+    missing = missing_env(app, broker, env)
     if "telegram" in app.monitoring.sinks:
         missing += [n for n in ("FLUYT_TELEGRAM_BOT_TOKEN", "FLUYT_TELEGRAM_CHAT_ID") if not env.get(n)]
+    net = {BrokerKind.BINANCE: " (testnet)", BrokerKind.OANDA: " (practice)"}
     print(f"mode: {'LIVE' if app.is_live else 'PAPER'}   broker: {broker.value}"
-          f"{' (testnet)' if broker is BrokerKind.BINANCE and not app.is_live else ''}")
+          f"{'' if app.is_live else net.get(broker, '')}")
     print(f"instruments: {', '.join(sorted(app.instruments)) or '(none)'}")
     print(f"kill switch file: {app.risk.kill_switch_file}")
     print(f"executor log: {app.executor.log_path}")

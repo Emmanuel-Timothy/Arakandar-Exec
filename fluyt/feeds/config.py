@@ -55,6 +55,19 @@ class BinanceFeedConfig(_Strict):
     max_conn_age_s: float = Field(default=23 * 3600.0, gt=0)  # Binance drops at 24h; leave earlier
 
 
+class OandaFeedConfig(_Strict):
+    """OANDA v20 pricing stream. Practice vs live and the token come from the app mode + env
+    (fluyt.oanda), never from here. OANDA sends a price only when it changes and a heartbeat every
+    ~5s; on each heartbeat the last TRADEABLE price is re-published with the receive time, because
+    a live stream with no new price means the price is unchanged. A price not updated for
+    restamp_max_age_s is no longer re-published (goes stale -> orders rejected)."""
+
+    open_timeout_s: float = Field(default=10.0, gt=0)
+    restamp_max_age_s: float = Field(default=300.0, gt=0)
+    max_conn_age_s: float = Field(default=6 * 3600.0, gt=0)  # periodic fresh connection
+    max_line_bytes: int = Field(default=1 << 16, gt=0)
+
+
 class FeedsConfig(_Strict):
     stale_after_s: float = Field(default=5.0, gt=0)  # symbol_stale when no valid tick this long
     silent_after_s: float = Field(default=15.0, gt=0)  # no message at all -> reconnect
@@ -66,3 +79,7 @@ class FeedsConfig(_Strict):
     reconnect: ReconnectConfig = ReconnectConfig()
     fx: dict[str, FxRateConfig] = {}  # quote currency -> rate source
     binance: BinanceFeedConfig = BinanceFeedConfig()
+    oanda: OandaFeedConfig = OandaFeedConfig()
+    # Stale alerts for a symbol whose market (Instrument.hours) is closed are suppressed; this long
+    # after a reopen it still counts as closed, so the first prices have time to arrive.
+    market_open_grace_s: float = Field(default=600.0, ge=0)

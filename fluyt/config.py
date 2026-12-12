@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fluyt.backtest.config import BacktestConfig
 from fluyt.brokers.binance.config import BinanceConfig
+from fluyt.brokers.oanda.config import OandaConfig
 from fluyt.execution.config import ExecutorConfig
 from fluyt.feeds.config import FeedsConfig
 from fluyt.instruments import Instrument
@@ -93,6 +94,7 @@ class AppConfig(_Strict):
     instruments: dict[str, Instrument] = {}  # internal symbol -> venue listing (feeds, adapters)
     feeds: FeedsConfig = FeedsConfig()
     binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
+    oanda: OandaConfig | None = None  # broker adapter; feed settings live under feeds.oanda
     monitoring: MonitoringConfig = MonitoringConfig()
     backtest: BacktestConfig = BacktestConfig()  # simulation only; never read by live code
     strategies: dict[str, StrategyConfig] = {}  # name -> strategy; live only when enabled
@@ -103,6 +105,8 @@ class AppConfig(_Strict):
             raise ValueError("mode: live requires live_confirmed: true")
         if self.binance and self.binance.http_timeout_s >= self.executor.broker_timeout_s:
             raise ValueError("binance.http_timeout_s must be < executor.broker_timeout_s")
+        if self.oanda and self.oanda.http_timeout_s >= self.executor.broker_timeout_s:
+            raise ValueError("oanda.http_timeout_s must be < executor.broker_timeout_s")
         return self
 
     @model_validator(mode="after")
