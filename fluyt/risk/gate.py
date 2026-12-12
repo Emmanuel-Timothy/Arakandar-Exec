@@ -32,6 +32,15 @@ Entry guards (never block a reducing order, never make the gate `halted`):
                     The calendar is in memory; refreshing it is a separate async task, so check()
                     never waits on the network. A blackout lookup that raises blocks the entry
                     (fail closed) but never a reducing order.
+Shorts and margin (perps, e.g. Binance USD-M):
+  shorts            a non-reducing order leaving a negative position needs risk.symbols.<S>
+                    allow_short (default: yes, except crypto without `leverage`, i.e. spot).
+  reduce_only flag  Order.reduce_only that would not shrink the position is rejected.
+  margin            symbols with `leverage` (exchange leverage, needs risk.margin) take new
+                    entries only with a margin snapshot (update_margin, from the reconciler) no
+                    older than margin.max_margin_age_s, the open position at least
+                    min_liquidation_distance_pct away from its liquidation price, and gross
+                    leveraged notional / equity <= max_account_leverage. Exits always pass.
 Cooldown and streak are driven by fill timestamps, so journal replay rebuilds them exactly and
 export_state carries them across compaction. Order times (rate limits) come back the same way
 from the journal's intent records (note_order).
@@ -80,6 +89,11 @@ class Code:
     LOSS_STREAK = "loss_streak_pause"
     NEWS_BLACKOUT = "news_blackout"
     PRICE_DEVIATION = "price_deviation"
+    NOT_REDUCING = "reduce_only_not_reducing"
+    SHORT_NOT_ALLOWED = "short_not_allowed"
+    MARGIN_DATA = "margin_data"
+    LIQUIDATION = "liquidation_distance"
+    LEVERAGE = "max_account_leverage"
     ORDER_SIZE = "max_order_notional"
     ASSET_LIMIT = "max_position_asset"
     CLASS_LIMIT = "max_position_class"
@@ -96,6 +110,13 @@ def _reject(code: str, reason: str) -> RiskDecision:
 
 def _valid_num(x: object) -> bool:
     return isinstance(x, Decimal) and x.is_finite() and x > 0
+
+
+@dataclass(frozen=True, slots=True)
+class _Margin:
+    equity: Decimal
+    liquidation: dict[str, Decimal]
+    ts: float
 
 
 @dataclass(slots=True)
@@ -130,6 +151,7 @@ class RiskGate:
         self._sod_unrealized: Decimal = ZERO
         self._daily_halt: str | None = None
         self.day: str | None = None  # trading-day key of the last reset_day (persisted)
+        self._margin: _Margin | None = None  # leveraged-broker account snapshot (not persisted)
 
     # ---------- state ----------
 
@@ -174,6 +196,42 @@ class RiskGate:
             return self.blackout.reason(symbol, asset_class, now)
         except Exception as e:  # noqa: BLE001 - unknown calendar state: no new entries
             return f"news calendar error: {type(e).__name__}: {e}"
+
+    def update_margin(self, equity: Decimal, liquidation: dict[str, Decimal], ts: float) -> None:
+        """Margin account snapshot from the broker (reconciler, off the order path): equity and
+        liquidation prices in base currency. Not persisted: after a restart entries on leveraged
+        symbols wait for the first snapshot."""
+        if not isinstance(equity, Decimal) or not equity.is_finite():
+            return
+        self._margin = _Margin(equity, {s: p for s, p in liquidation.items() if _valid_num(p)}, ts)
+
+    @property
+    def margin_equity(self) -> Decimal | None:
+        return self._margin.equity if self._margin is not None else None
+
+    def liquidation_distance_pct(self, symbol: str) -> Decimal | None:
+        """How far (% of mark) the mark can move against the position before the broker-reported
+        liquidation price; 0 if already beyond it. None: no position, liquidation price or mark."""
+        p, m = self.positions.get(symbol), self._margin
+        liq = m.liquidation.get(symbol) if m is not None else None
+        mark = self._mark(symbol)
+        if p is None or not p.qty or liq is None or mark is None or mark <= 0:
+            return None
+        d = (mark - liq) / mark if p.qty > 0 else (liq - mark) / mark
+        return max(ZERO, d * 100)
+
+    def account_leverage(self) -> Decimal | None:
+        """Gross notional of leveraged symbols' positions / margin equity, or None if unknown."""
+        m = self._margin
+        if m is None or m.equity <= 0:
+            return None
+        gross = ZERO
+        for s, p in self.positions.items():
+            sl = self.cfg.symbols.get(s)
+            mk = self._mark(s)
+            if p.qty and sl is not None and sl.leverage is not None and mk is not None:
+                gross += abs(p.qty) * mk
+        return gross / m.equity
 
     def cooldown_left(self, symbol: str, now: float) -> float:
         return max(0.0, self._cooldown_until.get(symbol, 0.0) - now)
@@ -428,6 +486,7 @@ class RiskGate:
                     strategy_id=FLATTEN_STRATEGY,
                     tick_ts=ts,
                     created_ts=now,
+                    reduce_only=True,
                 )
             )
         return out
@@ -464,6 +523,9 @@ class RiskGate:
         cur = self._projected(o.symbol)
         new = cur + o.side.sign * o.qty
         reducing = abs(new) < abs(cur) and (new == 0 or (new > 0) == (cur > 0))
+        if o.reduce_only and not reducing:
+            return _reject(Code.NOT_REDUCING, f"reduce_only order would not shrink {o.symbol} "
+                                              f"position {cur} (after pending orders)")
 
         # Kill switch.
         if self.kill_switch.is_tripped and not (reducing and cfg.kill_switch_allows_reducing):
@@ -525,6 +587,11 @@ class RiskGate:
         if reducing:
             return _OK
 
+        # Shorts only where the venue can short (margin/perps/CFDs), never by accident on spot.
+        if new < 0 and not cfg.short_allowed(o.symbol):
+            return _reject(Code.SHORT_NOT_ALLOWED, f"{o.symbol}: short positions not allowed "
+                                                   f"(position would be {new})")
+
         # Size and exposure limits (conservative price: worst of mark/limit).
         px = max(mark, o.limit_price) if o.limit_price is not None else mark
         notional = o.qty * px
@@ -553,6 +620,42 @@ class RiskGate:
             return _reject(Code.CLASS_LIMIT, f"{o.asset_class} notional {class_n} > {cl}")
         if total_n > cfg.max_total_exposure:
             return _reject(Code.EXPOSURE_LIMIT, f"total exposure {total_n} > {cfg.max_total_exposure}")
+        if sym.leverage is not None:
+            return self._check_margin(o, cur, new, px, now)
+        return _OK
+
+    def _check_margin(self, o: Order, cur: Decimal, new: Decimal, px: Decimal, now: float) -> RiskDecision:
+        """New entries on leveraged symbols: fresh account equity from the broker, current position
+        not near liquidation, and gross leveraged notional / equity within max_account_leverage."""
+        mc = self.cfg.margin
+        assert mc is not None  # RiskConfig validation: leverage requires margin
+        m = self._margin
+        if m is None:
+            return _reject(Code.MARGIN_DATA, "no margin account data from the broker yet")
+        age = now - m.ts
+        if age > mc.max_margin_age_s:
+            return _reject(Code.MARGIN_DATA, f"margin data {age:.0f}s old > {mc.max_margin_age_s}s")
+        if m.equity <= 0:
+            return _reject(Code.MARGIN_DATA, f"account equity {m.equity} <= 0")
+        if cur:
+            dist = self.liquidation_distance_pct(o.symbol)
+            if dist is not None and dist < mc.min_liquidation_distance_pct:
+                return _reject(Code.LIQUIDATION, f"{o.symbol} is {dist:.1f}% from liquidation "
+                                                 f"(< {mc.min_liquidation_distance_pct}%): no adding")
+        gross = abs(new) * px
+        for s in self._symbols_held():
+            if s == o.symbol or self.cfg.symbols.get(s) is None or self.cfg.symbols[s].leverage is None:
+                continue
+            q = abs(self._projected(s))
+            if q:
+                mk = self._mark(s)
+                if mk is None:
+                    return _reject(Code.INTERNAL, f"no price to value leveraged exposure in {s}")
+                gross += q * mk
+        lev = gross / m.equity
+        if lev > mc.max_account_leverage:
+            return _reject(Code.LEVERAGE, f"account leverage {lev:.2f}x > {mc.max_account_leverage}x "
+                                          f"(leveraged notional {gross:.2f} / equity {m.equity:.2f})")
         return _OK
 
     # ---------- helpers ----------

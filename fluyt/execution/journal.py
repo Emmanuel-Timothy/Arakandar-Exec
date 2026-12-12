@@ -47,13 +47,13 @@ def order_to_json(o: Order) -> dict[str, Any]:
     return {"cid": o.client_order_id, "symbol": o.symbol, "ac": o.asset_class.value,
             "side": o.side.value, "qty": str(o.qty), "type": o.order_type.value,
             "limit": _d(o.limit_price), "strategy": o.strategy_id, "tick_ts": o.tick_ts,
-            "created_ts": o.created_ts}
+            "created_ts": o.created_ts, **({"ro": True} if o.reduce_only else {})}
 
 
 def order_from_json(d: dict[str, Any]) -> Order:
     return Order(d["cid"], d["symbol"], AssetClass(d["ac"]), Side(d["side"]), Decimal(d["qty"]),
                  OrderType(d["type"]), None if d["limit"] is None else Decimal(d["limit"]),
-                 d["strategy"], float(d["tick_ts"]), float(d["created_ts"]))
+                 d["strategy"], float(d["tick_ts"]), float(d["created_ts"]), bool(d.get("ro", False)))
 
 
 def fill_to_json(f: Fill) -> dict[str, Any]:

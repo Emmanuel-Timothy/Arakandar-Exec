@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fluyt.backtest.config import BacktestConfig
 from fluyt.brokers.binance.config import BinanceConfig
+from fluyt.brokers.binance_futures.config import BinanceFuturesConfig
 from fluyt.brokers.mt5.config import Mt5Config
 from fluyt.brokers.oanda.config import OandaConfig
 from fluyt.execution.config import ExecutorConfig
@@ -36,6 +37,24 @@ class SymbolLimit(_Strict):
     asset_class: AssetClass
     max_position_notional: Decimal | None = Field(default=None, gt=0)  # overrides class default
     max_order_notional: Decimal | None = Field(default=None, gt=0)  # tighter single-order cap
+    # Short positions. None = class default: allowed except crypto without `leverage` (spot).
+    allow_short: bool | None = None
+    # Exchange leverage for a margined symbol (perps). Set on the exchange by the adapter at start
+    # and enables the risk gate's margin checks (needs risk.margin). None = unleveraged.
+    leverage: int | None = Field(default=None, ge=1)
+
+
+class MarginConfig(_Strict):
+    """Margin limits for symbols with `leverage` (risk gate; equity + liquidation prices come from
+    the broker via the reconciler every executor.margin_check_s)."""
+
+    max_account_leverage: Decimal = Field(default=Decimal("1.5"), gt=0)  # gross notional / equity
+    max_symbol_leverage: int = Field(default=2, ge=1, le=10)  # highest per-symbol leverage allowed
+    # No adding to a position closer than this to its liquidation price (and a critical alert).
+    min_liquidation_distance_pct: Decimal = Field(default=Decimal(25), gt=0, lt=100)
+    # Config check only: estimated liquidation distance at a fresh entry = 1/leverage - this.
+    maintenance_margin_rate: Decimal = Field(default=Decimal("0.005"), ge=0, lt=1)
+    max_margin_age_s: float = Field(default=120.0, gt=0)  # older snapshot -> new entries rejected
 
 
 class RiskConfig(_Strict):
@@ -80,6 +99,7 @@ class RiskConfig(_Strict):
     persist_kill_switch: bool = True
     day_rollover_utc: str = "00:00"  # daily loss limit resets here (HH:MM, UTC)
     symbols: dict[str, SymbolLimit] = {}  # only listed symbols may trade
+    margin: MarginConfig | None = None  # required when any symbol sets `leverage`
 
     @model_validator(mode="after")
     def _complete(self) -> "RiskConfig":
@@ -104,7 +124,27 @@ class RiskConfig(_Strict):
             raise ValueError("symbols: at least one tradable symbol required")
         from fluyt.risk.day import parse_hhmm  # local: fluyt.risk imports this module
         parse_hhmm(self.day_rollover_utc)
+        for name, s in self.symbols.items():
+            if s.leverage is None:
+                continue
+            m = self.margin
+            if m is None:
+                raise ValueError(f"symbols.{name}: leverage needs a risk.margin section")
+            if s.leverage > m.max_symbol_leverage:
+                raise ValueError(f"symbols.{name}: leverage {s.leverage} > margin.max_symbol_leverage "
+                                 f"{m.max_symbol_leverage}")
+            dist = (Decimal(1) / s.leverage - m.maintenance_margin_rate) * 100
+            if dist < m.min_liquidation_distance_pct:
+                raise ValueError(f"symbols.{name}: at {s.leverage}x a fresh position liquidates after "
+                                 f"~{dist:.1f}%, below margin.min_liquidation_distance_pct "
+                                 f"{m.min_liquidation_distance_pct}")
         return self
+
+    def short_allowed(self, symbol: str) -> bool:
+        s = self.symbols[symbol]
+        if s.allow_short is not None:
+            return s.allow_short
+        return s.asset_class is not AssetClass.CRYPTO or s.leverage is not None
 
     def tick_age_limit(self, ac: AssetClass) -> float:
         return self.max_tick_age_s_by_class.get(ac, self.max_tick_age_s)
@@ -133,6 +173,8 @@ class AppConfig(_Strict):
     instruments: dict[str, Instrument] = {}  # internal symbol -> venue listing (feeds, adapters)
     feeds: FeedsConfig = FeedsConfig()
     binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
+    # USD-M perpetuals adapter (shorts, isolated margin); feed settings under feeds.binance_futures
+    binance_futures: BinanceFuturesConfig | None = None
     oanda: OandaConfig | None = None  # broker adapter; feed settings live under feeds.oanda
     mt5: Mt5Config | None = None  # broker adapter; feed settings live under feeds.mt5
     monitoring: MonitoringConfig = MonitoringConfig()
@@ -146,6 +188,9 @@ class AppConfig(_Strict):
             raise ValueError("mode: live requires live_confirmed: true")
         if self.binance and self.binance.http_timeout_s >= self.executor.broker_timeout_s:
             raise ValueError("binance.http_timeout_s must be < executor.broker_timeout_s")
+        bf = self.binance_futures
+        if bf and bf.http_timeout_s >= self.executor.broker_timeout_s:
+            raise ValueError("binance_futures.http_timeout_s must be < executor.broker_timeout_s")
         if self.oanda and self.oanda.http_timeout_s >= self.executor.broker_timeout_s:
             raise ValueError("oanda.http_timeout_s must be < executor.broker_timeout_s")
         if self.mt5 and self.mt5.call_timeout_s + self.mt5.reconcile_max_wait_s >= self.executor.broker_timeout_s:
@@ -161,6 +206,11 @@ class AppConfig(_Strict):
                         if i.quote_ccy != self.base_currency and i.quote_ccy not in self.feeds.fx})
         if no_fx:
             raise ValueError(f"no feeds.fx rate to {self.base_currency} for quote currencies: {no_fx}")
+        for sym, i in self.instruments.items():
+            if i.venue == "binance_futures" and self.risk.symbols[sym].leverage is None:
+                raise ValueError(f"instruments.{sym} is a perpetual: set risk.symbols.{sym}.leverage")
+            if i.venue == "binance" and self.risk.symbols[sym].leverage is not None:
+                raise ValueError(f"instruments.{sym} is Binance spot: risk.symbols.{sym}.leverage must be unset")
         return self
 
     @model_validator(mode="after")

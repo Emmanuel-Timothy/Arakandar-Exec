@@ -162,7 +162,7 @@ def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
     missing = missing_env(app, broker, env)
     if "telegram" in app.monitoring.sinks:
         missing += [n for n in ("FLUYT_TELEGRAM_BOT_TOKEN", "FLUYT_TELEGRAM_CHAT_ID") if not env.get(n)]
-    net = {BrokerKind.BINANCE: " (testnet)", BrokerKind.OANDA: " (practice)", BrokerKind.MT5: " (demo)"}
+    net = {BrokerKind.BINANCE: " (testnet)", BrokerKind.BINANCE_FUTURES: " (futures testnet)", BrokerKind.OANDA: " (practice)", BrokerKind.MT5: " (demo)"}
     print(f"mode: {'LIVE' if app.is_live else 'PAPER'}   broker: {broker.value}"
           f"{'' if app.is_live else net.get(broker, '')}")
     print(f"instruments: {', '.join(sorted(app.instruments)) or '(none)'}")

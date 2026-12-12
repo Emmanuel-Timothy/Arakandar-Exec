@@ -49,6 +49,10 @@ class Order:
     strategy_id: str
     tick_ts: float  # epoch secs of the market tick the signal used
     created_ts: float
+    # Exit only: the risk gate rejects it unless it shrinks the position, and margin brokers send
+    # it with the venue's reduce-only flag, so it can never open the opposite side (e.g. after the
+    # exchange liquidated the position the bot still thinks it holds).
+    reduce_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

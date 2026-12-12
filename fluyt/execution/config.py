@@ -29,6 +29,9 @@ class ExecutorConfig(BaseModel):
     reconcile_interval_s: float = Field(default=15.0, gt=0)  # retry unresolved orders this often
     restart_settle_s: float = Field(default=10.0, ge=0)  # min order age before "not found" is final
     position_check_s: float = Field(default=300.0, gt=0)  # compare gate positions to broker balances
+    # Leveraged brokers (MarginSource): refresh equity + liquidation prices for the risk gate this
+    # often. Keep well under risk.margin.max_margin_age_s or entries get rejected as stale.
+    margin_check_s: float = Field(default=30.0, gt=0)
     # Broker may hold up to this % less than the gate (e.g. Binance takes buy fees in the coin).
     position_tolerance_pct: Decimal = Field(default=Decimal("1"), ge=0, lt=100)
     # ...or a shortfall worth less than this (base ccy): rounding dust left after sells.

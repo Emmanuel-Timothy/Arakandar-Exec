@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 BINANCE_TESTNET_WS = "wss://stream.testnet.binance.vision"
 BINANCE_PUBLIC_WS = "wss://data-stream.binance.vision"  # mainnet market data only, no keys
+BINANCE_FUTURES_TESTNET_WS = "wss://fstream.binancefuture.com"  # USD-M futures testnet
+BINANCE_FUTURES_WS = "wss://fstream.binance.com"  # USD-M futures mainnet market data, no keys
 
 
 class _Strict(BaseModel):
@@ -55,6 +57,10 @@ class BinanceFeedConfig(_Strict):
     ping_interval_s: float = Field(default=20.0, gt=0)
     ping_timeout_s: float = Field(default=20.0, gt=0)
     max_conn_age_s: float = Field(default=23 * 3600.0, gt=0)  # Binance drops at 24h; leave earlier
+
+
+class BinanceFuturesFeedConfig(BinanceFeedConfig):
+    ws_url: str = BINANCE_FUTURES_TESTNET_WS  # BINANCE_FUTURES_WS for real mainnet prices
 
 
 class OandaFeedConfig(_Strict):
@@ -106,6 +112,7 @@ class FeedsConfig(_Strict):
     reconnect: ReconnectConfig = ReconnectConfig()
     fx: dict[str, FxRateConfig] = {}  # quote currency -> rate source
     binance: BinanceFeedConfig = BinanceFeedConfig()
+    binance_futures: BinanceFuturesFeedConfig = BinanceFuturesFeedConfig()
     oanda: OandaFeedConfig = OandaFeedConfig()
     mt5: Mt5FeedConfig = Mt5FeedConfig()
     # Stale alerts for a symbol whose market (Instrument.hours) is closed are suppressed; this long

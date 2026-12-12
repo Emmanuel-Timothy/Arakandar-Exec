@@ -30,7 +30,7 @@ class BinanceFeed(Feed):
                  on_quote: QuoteCallback, reconnect: ReconnectConfig,
                  on_event: EventCallback | None = None, clock: Callable[[], float] = time.time,
                  connect: Callable[..., Any] = ws_connect) -> None:
-        super().__init__("binance", on_quote, reconnect, on_event, clock)
+        super().__init__(self.venue, on_quote, reconnect, on_event, clock)
         self.symbols = sorted({s.upper() for s in venue_symbols})
         if not self.symbols:
             raise ValueError("BinanceFeed needs at least one symbol")
@@ -95,3 +95,10 @@ class BinanceFeed(Feed):
         self._bad_this_session += 1
         if self._bad_this_session == 1:
             self.event(FeedEventKind.ERROR, f"bad message: {why}")
+
+
+class BinanceFuturesFeed(BinanceFeed):
+    """Binance USD-M perpetuals top of book: same `<symbol>@bookTicker` combined stream and message
+    shape (plus E/T times, unused: receive time is kept for one staleness rule across feeds)."""
+
+    venue = "binance_futures"

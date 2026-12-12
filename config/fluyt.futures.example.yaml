@@ -1,0 +1,143 @@
+# Binance USD-M perpetual futures (longs AND shorts). Copy to config/fluyt.yaml and run:
+#   python -m fluyt check --broker binance_futures
+#   python -m fluyt run   --broker binance_futures
+# Futures TESTNET (demo-fapi.binance.com) unless mode: live + live_confirmed: true (+ --confirm-live).
+# Keys from env only: BINANCE_FUTURES_TESTNET_API_KEY/_SECRET (paper), BINANCE_FUTURES_API_KEY/_SECRET
+# (live; give that key futures trading permission only, no withdrawals, IP-restricted).
+# Account must be in One-way position mode and Single-Asset margin mode: the bot checks and refuses
+# otherwise. It sets ISOLATED margin + the leverage below on each symbol itself at start.
+mode: paper            # paper (default) | live
+live_confirmed: false  # live requires mode: live AND live_confirmed: true
+
+risk:
+  # All notionals in account base currency.
+  max_position_notional_per_asset: {stock: 10000, fx: 20000, crypto: 5000, commodity: 10000}
+  max_position_notional_per_class: {stock: 40000, fx: 50000, crypto: 15000, commodity: 25000}
+  max_total_exposure: 100000
+  max_order_notional: 5000   # fat-finger cap on any single new/adding order
+  max_order_notional_per_class: {}  # tighter by class, e.g. {crypto: 2000}; symbols may set their own
+  max_daily_loss: 1000
+  flatten_on_daily_loss: true
+  max_tick_age_s: 5
+  max_tick_age_s_by_class: {fx: 2, crypto: 2}
+  max_clock_skew_s: 2
+  duplicate_window_s: 2
+  max_orders_per_minute: 60               # all strategies together
+  max_orders_per_minute_per_strategy: 30  # each strategy_id (risk flatten exempt)
+  strategy_max_orders_per_minute: {}      # per-strategy overrides, e.g. {ma_btc: 10}
+  max_price_deviation_pct: 5
+  kill_switch_file: /tmp/fluyt.KILL   # touch this file to halt all trading
+  kill_switch_allows_reducing: false  # true lets flatten orders through while killed
+  # Reduce-only: exits only, no new entries or flips. python -m fluyt reduce-only [--off]
+  # creates/deletes the file (takes effect on the next order, no restart). run --reduce-only too.
+  reduce_only: false
+  reduce_only_file: state/fluyt.REDUCE_ONLY
+  cooldown_after_exit_s: 60    # after a symbol's position closes, no re-entry there for this long
+  max_consecutive_losses: 3    # this many losing round trips in a row (fees in) pause entries...
+  loss_streak_pause_s: 3600    # ...for this long. 0 disables either guard.
+  flat_dust_notional: 5        # a position worth <= this counts as closed for those two (fee dust)
+  persist_kill_switch: true  # an automatic trip also creates kill_switch_file: restarts stay halted
+  day_rollover_utc: "00:00"  # daily loss limit resets at this UTC time
+  symbols:
+    # leverage = exchange leverage (isolated). 2x: a fresh position liquidates after a ~49.5% move.
+    # Shorts are allowed on leveraged symbols by default (allow_short: false to forbid).
+    BTCUSD: {asset_class: crypto, leverage: 2, max_position_notional: 3000}
+    ETHUSD: {asset_class: crypto, leverage: 2, max_position_notional: 3000}
+  margin:                       # checks for symbols with leverage (new entries only; exits always pass)
+    max_account_leverage: 1.5   # gross perp notional / futures account equity
+    max_symbol_leverage: 2      # config refuses any symbol above this
+    min_liquidation_distance_pct: 25  # no adding closer than this to liquidation (+ critical alert)
+    maintenance_margin_rate: 0.005    # for the config check of the leverage above only
+    max_margin_age_s: 120       # equity/liquidation snapshot older than this -> entries rejected
+
+executor:
+  queue_maxsize: 1000      # orders waiting beyond this are rejected, never blocked
+  max_quote_age_s: 5       # reject if the latest quote used as mark price is older
+  broker_timeout_s: 5      # per broker call attempt
+  broker_retries: 3        # only for errors where the order was definitely NOT accepted
+  backoff_base_s: 0.25
+  backoff_max_s: 5
+  flatten_on_kill: false   # flatten when the kill switch trips (needs risk.kill_switch_allows_reducing)
+  kill_poll_s: 0.1
+  log_path: logs/executor.jsonl
+  # Restart safety. The journal records every order id, in-flight order, fill and day rollover
+  # (fsync before each order is sent). Keep it on persistent disk; one running Fluyt per file.
+  journal_path: state/orders.jsonl
+  reconcile_interval_s: 15     # retry orders whose outcome is unknown (late fills)
+  restart_settle_s: 10         # an order must be this old before "broker has no record" is final
+  position_check_s: 300        # compare risk-gate positions with broker balances
+  position_tolerance_pct: 1    # broker may hold this much less (fees taken in the coin)...
+  position_dust_notional: 2    # ...or a shortfall worth less than this. Beyond: kill switch.
+                               # Perps: checked BOTH ways (extra or missing long/short -> kill switch);
+                               # trade nothing by hand on the bot's symbols in this account.
+  margin_check_s: 30           # refresh equity + liquidation prices for the risk gate
+
+base_currency: USD  # every price and notional the risk gate sees is in this currency
+
+# Internal symbol -> USD-M perpetual. Order.qty is in base_asset (BTC), signed position + long / - short.
+instruments:
+  BTCUSD: {venue: binance_futures, venue_symbol: BTCUSDT, base_asset: BTC, quote_ccy: USDT}
+  ETHUSD: {venue: binance_futures, venue_symbol: ETHUSDT, base_asset: ETH, quote_ccy: USDT}
+
+feeds:
+  stale_after_s: 5
+  silent_after_s: 15
+  watchdog_interval_s: 0.5
+  max_spread_pct: 2
+  max_jump_pct: 10
+  jump_confirm_ticks: 3
+  subscriber_queue_size: 1000
+  reconnect: {backoff_base_s: 0.5, backoff_max_s: 30, jitter: 0.2, healthy_after_s: 60}
+  fx:
+    # USDT -> USD from the real spot USDC/USDT rate (public mainnet data, no keys; the spot testnet
+    # may not list USDCUSDT). Refused (prices stop, entries rejected) on a depeg beyond 1%.
+    USDT: {venue: binance, venue_symbol: USDCUSDT, invert: true, expected_rate: 1, max_deviation_pct: 1, max_age_s: 60}
+  binance:
+    ws_url: wss://data-stream.binance.vision   # only the USDCUSDT reference above
+  binance_futures:
+    ws_url: wss://fstream.binancefuture.com    # futures TESTNET prices; wss://fstream.binance.com for mainnet
+    open_timeout_s: 10
+    ping_interval_s: 20
+    ping_timeout_s: 20
+    max_conn_age_s: 82800
+monitoring:
+  sinks: [log, telegram]   # log always on; telegram needs FLUYT_TELEGRAM_BOT_TOKEN + FLUYT_TELEGRAM_CHAT_ID in env
+  telegram_min_severity: warning   # info | warning | critical
+  poll_s: 1                # kill switch / daily loss / position price checks
+  renotify_s: 900          # repeat unresolved alerts every 15 min
+  feed_stale_s: 10         # watchdog: feed with no message for this long -> critical
+  feed_stale_s_by_feed: {}
+  position_price_stale_s: 30   # held position with no fresh price -> critical
+  position_price_stale_s_by_class: {fx: 10, crypto: 10}
+  sink_timeout_s: 10
+  sink_retries: 3
+  # Dead-man heartbeat: pings env FLUYT_HEARTBEAT_URL (e.g. a healthchecks.io check URL) every
+  # interval; that service alerts you when pings stop (crash, hang, host or network down).
+  heartbeat_interval_s: 60
+  heartbeat_required: false  # set true before running with real money
+
+news:                    # entry blackouts around scheduled high-impact events (fluyt.news)
+  enabled: true          # the risk gate blocks NEW entries near events; exits always pass
+  sources: [forexfactory]  # free weekly calendar; needs normal internet (blocked in the cloud sandbox)
+  files: []              # your own events: CSV time_utc,currency,impact,title (currency may be CRYPTO / ALL)
+  min_impact: high
+  before_s: 900          # default window: 15 min before ...
+  after_s: 900           # ... to 15 min after. FOMC/rate decisions 30m/60m, NFP/CPI 15m/30m (news.windows)
+  refresh_s: 3600
+  cache_file: state/news_calendar.json
+  stale_after_s: 129600  # 36 h without a successful refresh ->
+  on_stale: block_entries  # ... block entries everywhere (or: warn)
+  # check: python -m fluyt --config <this file> news
+
+binance_futures:
+  recv_window_ms: 3000      # small: bounds how long a timed-out order can still appear
+  not_found_grace_s: 1
+  reconcile_max_wait_s: 1
+  http_timeout_s: 4         # must be < executor.broker_timeout_s
+  connect_timeout_s: 2
+  rate_limit_headroom: 0.8
+  startup_retries: 3
+  max_leverage: 3           # adapter's own ceiling, independent of risk.symbols leverage
+  taker_fee_rate: 0.0005    # P&L fee estimate only when Binance's trade list cannot be read
+
+strategies: {}   # add the hourly breakout here once it is merged (see its own example config)

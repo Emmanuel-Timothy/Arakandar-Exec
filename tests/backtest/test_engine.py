@@ -61,9 +61,11 @@ async def test_orders_go_through_the_real_risk_gate() -> None:
 
 
 async def test_broker_rejects_are_reported_and_release_reservation() -> None:
-    app = app_config(risk={"max_position_notional_per_asset": {c: 150 for c in ("stock", "fx", "crypto", "commodity")}})
+    app = app_config(risk={"max_position_notional_per_asset": {c: 150 for c in ("stock", "fx", "crypto", "commodity")},
+                           "symbols": {"BTCUSD": {"asset_class": "crypto", "allow_short": True},
+                                       "ETHUSD": {"asset_class": "crypto"}}})
     data = {"BTCUSD": bars("BTCUSD", ["100", "100", "100", "100"])}
-    # sell with nothing held (spot) -> broker reject; then a buy must still fit the asset limit
+    # sell with nothing held (spot; gate told shorts are fine) -> broker reject; then a buy must still fit the asset limit
     res = await run_backtest(app, scripted({0: (Side.SELL, "1"), 1: (Side.BUY, "1")}), data)
     assert [r.status for r in res.reports] == [ExecStatus.REJECTED, ExecStatus.FILLED]
     assert list(res.metrics.rejects_by_reason) == ["broker:insufficient BTCUSD balance"]

@@ -15,6 +15,8 @@ Restart safety (order journal, executor.journal_path):
 Broker choice:
   sim     - PaperBroker: simulated fills at the live feed price. No keys, nothing leaves the box.
   binance - BinanceBroker: TESTNET unless the config is live (mode: live + live_confirmed: true).
+  binance_futures - BinanceFuturesBroker: USD-M perpetuals (shorts, isolated margin, low fixed
+            leverage), futures TESTNET (demo-fapi.binance.com) unless the config is live.
   oanda   - OandaBroker: PRACTICE account unless the config is live.
   mt5     - Mt5Broker: MetaTrader 5 DEMO account unless the config is live (Windows + running
             terminal; the feed and the adapter share one terminal session).
@@ -31,6 +33,7 @@ from enum import StrEnum
 from typing import Any
 
 from fluyt.brokers.binance import BinanceBroker
+from fluyt.brokers.binance_futures import BinanceFuturesBroker
 from fluyt.brokers.mt5 import Mt5Broker
 from fluyt.brokers.oanda import OandaBroker
 from fluyt.config import AppConfig
@@ -52,6 +55,7 @@ log = logging.getLogger("fluyt.runtime")
 class BrokerKind(StrEnum):
     SIM = "sim"
     BINANCE = "binance"
+    BINANCE_FUTURES = "binance_futures"
     OANDA = "oanda"
     MT5 = "mt5"
 
@@ -93,7 +97,7 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
         raise StartupError("feeds.replay (replayed prices) is only allowed in paper mode with --broker sim")
     if app.is_live:
         if broker is BrokerKind.SIM:
-            raise StartupError("live config needs a real broker (--broker binance|oanda|mt5)")
+            raise StartupError("live config needs a real broker (--broker binance|binance_futures|oanda|mt5)")
         if not confirm_live:
             raise StartupError("config is LIVE (real money). Pass --confirm-live to start.")
     if broker is BrokerKind.BINANCE:
@@ -101,6 +105,13 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
             raise StartupError("--broker binance needs a `binance:` section in the config")
         if not any(i.venue == "binance" for i in app.instruments.values()):
             raise StartupError("--broker binance needs at least one instrument with venue: binance")
+    if broker is BrokerKind.BINANCE_FUTURES:
+        if app.binance_futures is None:
+            raise StartupError("--broker binance_futures needs a `binance_futures:` section in the config")
+        if app.risk.margin is None:
+            raise StartupError("--broker binance_futures needs a `risk.margin:` section")
+        if not any(i.venue == "binance_futures" for i in app.instruments.values()):
+            raise StartupError("--broker binance_futures needs at least one instrument with venue: binance_futures")
     if broker is BrokerKind.OANDA:
         if app.oanda is None:
             raise StartupError("--broker oanda needs an `oanda:` section in the config")
@@ -120,11 +131,14 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
 def missing_env(app: AppConfig, broker: BrokerKind, env: Mapping[str, str]) -> list[str]:
     """Names (never values) of required env vars that are not set."""
     from fluyt.brokers.binance.adapter import ENV_LIVE, ENV_TESTNET
+    from fluyt.brokers.binance_futures import ENV_LIVE as BF_LIVE, ENV_TESTNET as BF_TESTNET
     from fluyt.mt5 import env_names as mt5_env_names
     from fluyt.oanda import env_names as oanda_env_names
     need: list[str] = []
     if broker is BrokerKind.BINANCE:
         need += ENV_LIVE if app.is_live else ENV_TESTNET
+    if broker is BrokerKind.BINANCE_FUTURES:
+        need += BF_LIVE if app.is_live else BF_TESTNET
     oanda_feed = app.feeds.replay is None and any(i.venue == "oanda" for i in app.instruments.values())
     if broker is BrokerKind.OANDA or oanda_feed:
         need += oanda_env_names(app.is_live)  # the OANDA price stream needs the token too
@@ -221,6 +235,9 @@ class Runtime:
             if self.broker_kind is BrokerKind.OANDA:
                 return OandaBroker.from_config(self.app, None, self.feeds.fx.to_base, env=env,
                                                emit=self.sink.emit, **kw)
+            if self.broker_kind is BrokerKind.BINANCE_FUTURES:
+                return BinanceFuturesBroker.from_config(self.app, None, self.feeds.fx.to_base, env=env,
+                                                        emit=self.sink.emit, **kw)
             return BinanceBroker.from_config(self.app, None, self.feeds.fx.to_base, env=env,
                                              emit=self.sink.emit, **kw)
         except RuntimeError as e:  # missing keys / section: refuse cleanly, never echo values
@@ -304,6 +321,10 @@ class Runtime:
         except Exception as e:  # noqa: BLE001 - unverified positions: do not trade on them
             self.kill.trip(f"startup position check failed: {e!r}")
             self.sink.emit("reconciler_error", error=f"startup position check: {e!r}")
+        try:  # leveraged brokers: the gate rejects new entries until it has a margin snapshot
+            await self.reconciler.check_margin()
+        except Exception as e:  # noqa: BLE001 - entries stay blocked; the reconciler retries
+            self.sink.emit("reconciler_error", error=f"startup margin check: {e!r}")
 
     async def _roll_day_if_needed(self) -> None:
         day = day_key(self._clock(), self.app.risk.day_rollover_utc)

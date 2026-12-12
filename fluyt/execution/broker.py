@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol, TypeVar
 
@@ -49,6 +50,32 @@ class BalanceSource(Protocol):
     async def get_balances(self) -> dict[str, Decimal]:
         """Total holding per asset (free + locked)."""
         ...
+
+
+class PositionSource(Protocol):
+    """Optional capability of margin/CFD brokers: signed net position per internal symbol
+    (+ long, - short). The reconciler then checks positions two-sided."""
+
+    def position_symbols(self) -> list[str]: ...
+
+    async def get_positions(self) -> dict[str, Decimal]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MarginState:
+    """Margin account snapshot, all in account base currency. liquidation: internal symbol ->
+    liquidation price, only for open positions the broker reports one for."""
+
+    equity: Decimal
+    ts: float
+    liquidation: dict[str, Decimal] = field(default_factory=dict)
+
+
+class MarginSource(Protocol):
+    """Optional capability of leveraged brokers (e.g. Binance USD-M futures): account equity and
+    liquidation prices, fed to the risk gate's margin checks by the reconciler."""
+
+    async def get_margin_state(self) -> MarginState: ...
 
 
 async def call_with_retry(
