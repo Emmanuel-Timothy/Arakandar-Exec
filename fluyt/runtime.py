@@ -29,7 +29,6 @@ from fluyt.execution.broker import call_with_retry
 from fluyt.feeds import FeedManager
 from fluyt.feeds.events import FeedEvent
 from fluyt.monitoring import AlertSink, Monitor, build_monitoring
-from fluyt.oanda import env_names as oanda_env_names
 from fluyt.risk import KillSwitch, RiskGate
 
 log = logging.getLogger("fluyt.runtime")
@@ -99,6 +98,7 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
 def missing_env(app: AppConfig, broker: BrokerKind, env: Mapping[str, str]) -> list[str]:
     """Names (never values) of required env vars that are not set."""
     from fluyt.brokers.binance.adapter import ENV_LIVE, ENV_TESTNET
+    from fluyt.oanda import env_names as oanda_env_names
     need: list[str] = []
     if broker is BrokerKind.BINANCE:
         need += ENV_LIVE if app.is_live else ENV_TESTNET
