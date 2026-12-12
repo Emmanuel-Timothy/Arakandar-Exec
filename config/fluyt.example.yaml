@@ -18,6 +18,8 @@ risk:
   max_price_deviation_pct: 5
   kill_switch_file: /tmp/fluyt.KILL   # touch this file to halt all trading
   kill_switch_allows_reducing: false  # true lets flatten orders through while killed
+  persist_kill_switch: true  # an automatic trip also creates kill_switch_file: restarts stay halted
+  day_rollover_utc: "00:00"  # daily loss limit resets at this UTC time
   symbols:
     AAPL: {asset_class: stock}
     EURUSD: {asset_class: fx}
@@ -34,6 +36,14 @@ executor:
   flatten_on_kill: false   # flatten when the kill switch trips (needs risk.kill_switch_allows_reducing)
   kill_poll_s: 0.1
   log_path: logs/executor.jsonl
+  # Restart safety. The journal records every order id, in-flight order, fill and day rollover
+  # (fsync before each order is sent). Keep it on persistent disk; one running Fluyt per file.
+  journal_path: state/orders.jsonl
+  reconcile_interval_s: 15     # retry orders whose outcome is unknown (late fills)
+  restart_settle_s: 10         # an order must be this old before "broker has no record" is final
+  position_check_s: 300        # compare risk-gate positions with broker balances
+  position_tolerance_pct: 1    # broker may hold this much less (fees taken in the coin)...
+  position_dust_notional: 2    # ...or a shortfall worth less than this. Beyond: kill switch.
 
 base_currency: USD  # every price and notional the risk gate sees is in this currency
 
@@ -72,6 +82,10 @@ monitoring:
   position_price_stale_s_by_class: {fx: 10, crypto: 10}
   sink_timeout_s: 10
   sink_retries: 3
+  # Dead-man heartbeat: pings env FLUYT_HEARTBEAT_URL (e.g. a healthchecks.io check URL) every
+  # interval; that service alerts you when pings stop (crash, hang, host or network down).
+  heartbeat_interval_s: 60
+  heartbeat_required: false  # set true before running with real money
 
 # Binance spot. Testnet (testnet.binance.vision) unless mode: live + live_confirmed: true.
 # Keys from env only: BINANCE_TESTNET_API_KEY/_SECRET (paper), BINANCE_API_KEY/_SECRET (live).

@@ -31,3 +31,8 @@ class MonitoringConfig(BaseModel):
     sink_retries: int = Field(default=3, ge=0)
     backoff_base_s: float = Field(default=1.0, ge=0)
     backoff_max_s: float = Field(default=30.0, ge=0)
+    # External dead-man heartbeat: pings env FLUYT_HEARTBEAT_URL (e.g. a healthchecks.io check).
+    heartbeat_interval_s: float = Field(default=60.0, gt=0)  # set the service's period to match
+    heartbeat_timeout_s: float = Field(default=10.0, gt=0)
+    heartbeat_retries: int = Field(default=2, ge=0)
+    heartbeat_required: bool = False  # true: refuse to start without FLUYT_HEARTBEAT_URL

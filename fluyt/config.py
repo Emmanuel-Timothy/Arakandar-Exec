@@ -51,6 +51,10 @@ class RiskConfig(_Strict):
     max_price_deviation_pct: Decimal = Field(default=Decimal("5"), gt=0)  # limit vs mark
     kill_switch_file: Path | None = None  # trading halts while this file exists
     kill_switch_allows_reducing: bool = False
+    # An in-process trip (e.g. unknown order state) also creates kill_switch_file, so a restart
+    # stays halted until a person deletes it.
+    persist_kill_switch: bool = True
+    day_rollover_utc: str = "00:00"  # daily loss limit resets here (HH:MM, UTC)
     symbols: dict[str, SymbolLimit] = {}  # only listed symbols may trade
 
     @model_validator(mode="after")
@@ -68,6 +72,8 @@ class RiskConfig(_Strict):
             raise ValueError("max_tick_age_s_by_class values must be > 0")
         if not self.symbols:
             raise ValueError("symbols: at least one tradable symbol required")
+        from fluyt.risk.day import parse_hhmm  # local: fluyt.risk imports this module
+        parse_hhmm(self.day_rollover_utc)
         return self
 
     def tick_age_limit(self, ac: AssetClass) -> float:

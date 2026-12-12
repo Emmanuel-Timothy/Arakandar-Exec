@@ -2,8 +2,15 @@
 
 ORDER PATH: this module creates the only OrderExecutor. Anything that wants an order placed
 (strategies later, the manual test order now) calls `runtime.executor.submit(order)`.
-Nothing here talks to the broker except startup (`start`) and the shutdown backstop
-(`cancel_all`), which never places orders.
+Nothing here talks to the broker except startup (`start`), the reconciler (read-only: order
+status and balances) and the shutdown backstop (`cancel_all`), none of which place orders.
+
+Restart safety (order journal, executor.journal_path):
+  build:  lock + load the journal, rebuild risk-gate positions / day PnL, seed used order ids
+  start:  broker.start -> compact journal -> reconcile orders left open by the last run (unknown
+          after settle -> kill switch) -> roll the trading day if it changed -> check positions
+          against broker balances (mismatch -> kill switch) -> executor -> background tasks
+          (reconciler, day rollover, external heartbeat)
 
 Broker choice:
   sim     - PaperBroker: simulated fills at the live feed price. No keys, nothing leaves the box.
@@ -24,10 +31,14 @@ from fluyt.brokers.binance import BinanceBroker
 from fluyt.config import AppConfig
 from fluyt.execution import Broker, OrderExecutor, PaperBroker
 from fluyt.execution.broker import call_with_retry
+from fluyt.execution.journal import JournalError, OrderJournal
+from fluyt.execution.reconcile import Reconciler, restore_gate
 from fluyt.feeds import FeedManager
 from fluyt.feeds.events import FeedEvent
 from fluyt.monitoring import AlertSink, Monitor, build_monitoring
+from fluyt.monitoring.heartbeat import ENV_URL as HEARTBEAT_ENV, Heartbeat
 from fluyt.risk import KillSwitch, RiskGate
+from fluyt.risk.day import day_key
 
 log = logging.getLogger("fluyt.runtime")
 
@@ -66,12 +77,24 @@ class Runtime:
                  feed_connect: Callable[..., Any] | None = None,
                  alert_sinks: list[AlertSink] | None = None,
                  broker_kw: dict[str, Any] | None = None,
+                 heartbeat_kw: dict[str, Any] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         preflight(app, broker, confirm_live=confirm_live)
         env = os.environ if env is None else env
         self.app, self.broker_kind, self._clock = app, broker, clock
-        self.kill = KillSwitch(app.risk.kill_switch_file)
+        self.kill = KillSwitch(app.risk.kill_switch_file, persist=app.risk.persist_kill_switch)
         self.gate = RiskGate(app.risk, self.kill)
+        self.journal = OrderJournal(app.executor.journal_path, fsync=app.executor.journal_fsync)
+        try:
+            self.journal.lock()
+            self._jstate = self.journal.load()
+            restore_gate(self.gate, self._jstate)
+        except JournalError as e:
+            self.journal.close()
+            raise StartupError(f"order journal: {e}") from None
+        except Exception as e:  # noqa: BLE001 - a journal we cannot replay: never guess
+            self.journal.close()
+            raise StartupError(f"order journal replay failed: {e!r}") from None
         # Feeds and monitoring need each other: the monitor reads feed health, feeds emit events
         # to the monitor. The forwarder is bound before any feed task starts.
         self.monitor: Monitor | None = None
@@ -85,8 +108,13 @@ class Runtime:
             raise StartupError(f"monitoring: {e}") from None
         self.broker: Broker = self._build_broker(env, broker_kw or {})
         self.executor = OrderExecutor.from_config(app, self.gate, self.broker, self.feeds.book,
-                                                  self.kill, self.sink)
+                                                  self.kill, self.sink, journal=self.journal,
+                                                  seen_ids=self._jstate.ids)
+        self.reconciler = Reconciler(app.executor, self.executor, self.broker, self.gate,
+                                     self.journal, self.kill, self.sink, clock=clock)
+        self.heartbeat = self._build_heartbeat(env, heartbeat_kw or {})
         self._exec_task: asyncio.Task[None] | None = None
+        self._bg: list[asyncio.Task[None]] = []
         self._started = False
         self._closed = False
 
@@ -102,6 +130,27 @@ class Runtime:
                                              emit=self.sink.emit, **kw)
         except RuntimeError as e:  # missing keys / section: refuse cleanly, never echo values
             raise StartupError(str(e)) from None
+
+    def _build_heartbeat(self, env: Mapping[str, str], kw: dict[str, Any]) -> Heartbeat | None:
+        m = self.app.monitoring
+        url = env.get(HEARTBEAT_ENV, "")
+        if not url:
+            if m.heartbeat_required:
+                raise StartupError(f"monitoring.heartbeat_required is set but {HEARTBEAT_ENV} is not")
+            log.warning("no %s: nobody outside this process will notice if it dies", HEARTBEAT_ENV)
+            return None
+        try:
+            return Heartbeat(url, interval_s=m.heartbeat_interval_s, timeout_s=m.heartbeat_timeout_s,
+                             retries=m.heartbeat_retries, healthy=self.healthy, emit=self.sink.emit,
+                             **kw)
+        except ValueError as e:
+            raise StartupError(str(e)) from None
+
+    def healthy(self) -> bool:
+        """Process is doing its job: the executor task is alive. (A tripped kill switch is still
+        healthy here: the process is up and alerting; Telegram reports the halt.)"""
+        t = self._exec_task
+        return t is not None and not t.done() and not self._closed
 
     @property
     def mode(self) -> str:
@@ -132,8 +181,44 @@ class Runtime:
         start = getattr(self.broker, "start", None)
         if start is not None:
             await start()
+        await self._recover()
         self._exec_task = asyncio.create_task(self.executor.run(), name="fluyt-executor")
         await asyncio.sleep(0)  # let run() claim the single-consumer slot
+        self._bg = [asyncio.create_task(self.reconciler.run(), name="fluyt-reconciler"),
+                    asyncio.create_task(self._day_loop(), name="fluyt-day")]
+        if self.heartbeat is not None:
+            self._bg.append(asyncio.create_task(self.heartbeat.run(), name="fluyt-heartbeat"))
+
+    async def _recover(self) -> None:
+        """Before the executor takes orders: settle the last run's loose ends."""
+        st = self._jstate
+        await asyncio.to_thread(self.journal.compact, st, self.gate.export_state())
+        if st.open:
+            log.warning("%d order(s) were in flight when Fluyt last stopped: reconciling",
+                        len(st.open))
+        self.sink.emit("recovery_started", open_orders=len(st.open),
+                       positions={s: str(p.qty) for s, p in self.gate.positions.items()},
+                       day=self.gate.day, realized_today=str(self.gate.realized_today))
+        await self.reconciler.resolve_open(startup=True)
+        await self._roll_day_if_needed()
+        try:
+            await self.reconciler.check_positions()
+        except Exception as e:  # noqa: BLE001 - unverified positions: do not trade on them
+            self.kill.trip(f"startup position check failed: {e!r}")
+            self.sink.emit("reconciler_error", error=f"startup position check: {e!r}")
+
+    async def _roll_day_if_needed(self) -> None:
+        day = day_key(self._clock(), self.app.risk.day_rollover_utc)
+        if self.gate.day != day:
+            await self.executor.roll_day(day)
+
+    async def _day_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                await self._roll_day_if_needed()
+            except Exception as e:  # noqa: BLE001
+                self.sink.emit("reconciler_error", error=f"day rollover: {e!r}")
 
     async def wait_for_price(self, symbol: str, timeout_s: float) -> bool:
         """True once the book has a quote no older than the executor's max_quote_age_s."""
@@ -154,6 +239,9 @@ class Runtime:
         self._closed = True
         log.info("shutting down: %s", reason)
         self.sink.emit("runtime_stopping", reason=reason)
+        for t in self._bg:
+            t.cancel()
+        await asyncio.gather(*self._bg, return_exceptions=True)
         await self.executor.stop()
         if self._exec_task is not None:
             with contextlib.suppress(Exception):
@@ -170,6 +258,10 @@ class Runtime:
         if close is not None:
             with contextlib.suppress(Exception):
                 await close()
+        if self.heartbeat is not None:
+            with contextlib.suppress(Exception):
+                await self.heartbeat.close()
+        self.journal.close()
         assert self.monitor is not None
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.monitor.close(), self.app.monitoring.sink_timeout_s * 2)

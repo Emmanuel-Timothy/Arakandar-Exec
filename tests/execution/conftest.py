@@ -58,6 +58,10 @@ class FakeGate:
     def on_reject_or_cancel(self, order: Order) -> None:
         self.released.append(order)
 
+    def reset_day(self, now: float, day: str | None = None,
+                  sod_unrealized: Decimal | None = None) -> Decimal:
+        return sod_unrealized or Decimal(0)
+
     def flatten_orders(self, now: float) -> list[Order]:
         out, self.flatten = self.flatten, []
         return out
