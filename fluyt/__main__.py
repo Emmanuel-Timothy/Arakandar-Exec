@@ -3,6 +3,7 @@
   python -m fluyt check [--broker sim|binance|oanda]   validate config + env, no network
   python -m fluyt run   [--broker sim|binance|oanda] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
   python -m fluyt kill  [reason]                     halt all trading (touches the kill file)
+  python -m fluyt reduce-only [reason] | --off       exits only / back to normal (reduce-only file)
 
 Paper is the default. --broker binance uses the Binance TESTNET and --broker oanda the OANDA
 PRACTICE account unless the config is live, and a live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
@@ -67,6 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="start feeds, risk gate, monitoring, broker and executor")
     broker_args(r)
+    r.add_argument("--reduce-only", action="store_true",
+                   help="start in reduce-only mode: only orders that shrink a position pass")
     r.add_argument("--no-strategies", action="store_true",
                    help="do not start the enabled strategies from the config")
     r.add_argument("--test-order", metavar="SYMBOL:SIDE:QTY",
@@ -85,6 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     k = sub.add_parser("kill", help="halt all trading now: creates risk.kill_switch_file")
     k.add_argument("reason", nargs="*", help="written into the kill file")
+
+    ro = sub.add_parser("reduce-only", help="exits only: creates risk.reduce_only_file (--off removes it)")
+    ro.add_argument("reason", nargs="*", help="written into the file")
+    ro.add_argument("--off", action="store_true", help="lift reduce-only (deletes the file)")
     return p
 
 
@@ -102,6 +109,24 @@ def cmd_kill(app: AppConfig, reason: str) -> int:
     return EXIT_OK
 
 
+def cmd_reduce_only(app: AppConfig, reason: str, off: bool) -> int:
+    f = app.risk.reduce_only_file
+    if f is None:
+        print("risk.reduce_only_file is not set in the config; cannot signal a running Fluyt.",
+              file=sys.stderr)
+        return EXIT_REFUSED
+    if off:
+        f.unlink(missing_ok=True)
+        extra = " (config reduce_only: true still applies)" if app.risk.reduce_only else ""
+        print(f"REDUCE-ONLY OFF: removed {f}. New entries allowed on the next order{extra}.")
+        return EXIT_OK
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {reason or 'manual reduce-only'}\n")
+    print(f"REDUCE-ONLY ON: {f}\nRunning Fluyt now accepts only orders that shrink a position. "
+          "Open positions are kept. Undo: python -m fluyt reduce-only --off")
+    return EXIT_OK
+
+
 def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
               env: Mapping[str, str]) -> int:
     preflight(app, broker, confirm_live=confirm_live)
@@ -113,6 +138,8 @@ def cmd_check(app: AppConfig, broker: BrokerKind, confirm_live: bool,
           f"{'' if app.is_live else net.get(broker, '')}")
     print(f"instruments: {', '.join(sorted(app.instruments)) or '(none)'}")
     print(f"kill switch file: {app.risk.kill_switch_file}")
+    print(f"reduce-only file: {app.risk.reduce_only_file}"
+          f"{'   (reduce_only: true in config)' if app.risk.reduce_only else ''}")
     print(f"executor log: {app.executor.log_path}")
     if missing:
         print("missing env vars: " + ", ".join(missing), file=sys.stderr)
@@ -218,8 +245,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.cmd == "kill":
             return cmd_kill(app, " ".join(args.reason))
+        if args.cmd == "reduce-only":
+            return cmd_reduce_only(app, " ".join(args.reason), args.off)
         if args.cmd == "check":
             return cmd_check(app, args.broker, args.confirm_live, os.environ)
+        if getattr(args, "reduce_only", False):
+            app = app.model_copy(update={"risk": app.risk.model_copy(update={"reduce_only": True})})
         return asyncio.run(run(app, args))
     except (StartupError, ManualOrderError) as e:
         print(f"refused: {e}", file=sys.stderr)

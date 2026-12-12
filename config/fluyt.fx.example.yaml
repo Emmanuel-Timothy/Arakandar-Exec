@@ -21,9 +21,15 @@ risk:
   max_clock_skew_s: 2
   duplicate_window_s: 2
   max_orders_per_minute: 30
+  max_orders_per_minute_per_strategy: 10
   max_price_deviation_pct: 1      # limit vs mark; FX rarely moves 1% in seconds
   kill_switch_file: /tmp/fluyt-fx.KILL
   kill_switch_allows_reducing: false
+  reduce_only: false
+  reduce_only_file: state/fluyt-fx.REDUCE_ONLY   # python -m fluyt reduce-only [--off]
+  cooldown_after_exit_s: 300      # no re-entry in a pair for 5 min after closing it
+  max_consecutive_losses: 3
+  loss_streak_pause_s: 14400      # 4h pause after 3 losing trades in a row
   symbols:
     EURUSD: {asset_class: fx}
     GBPUSD: {asset_class: fx}

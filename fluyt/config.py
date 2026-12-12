@@ -33,6 +33,7 @@ class _Strict(BaseModel):
 class SymbolLimit(_Strict):
     asset_class: AssetClass
     max_position_notional: Decimal | None = Field(default=None, gt=0)  # overrides class default
+    max_order_notional: Decimal | None = Field(default=None, gt=0)  # tighter single-order cap
 
 
 class RiskConfig(_Strict):
@@ -41,14 +42,31 @@ class RiskConfig(_Strict):
     # Max gross notional across all symbols of a class.
     max_position_notional_per_class: dict[AssetClass, Decimal]
     max_total_exposure: Decimal = _Pos
-    max_order_notional: Decimal = _Pos  # fat-finger cap on a single order
+    max_order_notional: Decimal = _Pos  # fat-finger cap on a single order (all symbols)
+    # Tighter single-order caps by class; a symbol's own max_order_notional can tighten further.
+    # The smallest applicable cap wins. Reducing orders are exempt (bounded by the position).
+    max_order_notional_per_class: dict[AssetClass, Decimal] = {}
     max_daily_loss: Decimal = _Pos  # positive number; halt when day PnL <= -max_daily_loss
     flatten_on_daily_loss: bool = False
     max_tick_age_s: float = Field(default=5.0, gt=0)
     max_tick_age_s_by_class: dict[AssetClass, float] = {}
     max_clock_skew_s: float = Field(default=2.0, ge=0)  # tick_ts may be at most this far in the future
     duplicate_window_s: float = Field(default=2.0, ge=0)  # same symbol/side/qty/price within window
-    max_orders_per_minute: int = Field(default=60, gt=0)
+    max_orders_per_minute: int = Field(default=60, gt=0)  # all strategies together
+    # Per strategy_id (risk_flatten exempt); strategy_max_orders_per_minute overrides by id.
+    max_orders_per_minute_per_strategy: int = Field(default=30, gt=0)
+    strategy_max_orders_per_minute: dict[str, int] = {}
+    # Reduce-only: only orders that shrink a position pass (no new entries, no flips). On while
+    # reduce_only is true, while reduce_only_file exists (python -m fluyt reduce-only), or after
+    # RiskGate.set_reduce_only(). Deleting the file lifts it; no restart needed.
+    reduce_only: bool = False
+    reduce_only_file: Path | None = None
+    # Cooldowns. After a position in a symbol is closed (or flipped), new entries in that symbol
+    # wait cooldown_after_exit_s. After max_consecutive_losses losing round trips in a row (any
+    # symbol, fees included) all new entries pause for loss_streak_pause_s. 0 disables either.
+    cooldown_after_exit_s: float = Field(default=60.0, ge=0)
+    max_consecutive_losses: int = Field(default=3, ge=0)
+    loss_streak_pause_s: float = Field(default=3600.0, ge=0)
     max_price_deviation_pct: Decimal = Field(default=Decimal("5"), gt=0)  # limit vs mark
     kill_switch_file: Path | None = None  # trading halts while this file exists
     kill_switch_allows_reducing: bool = False
@@ -69,6 +87,12 @@ class RiskConfig(_Strict):
                 raise ValueError(f"{name} missing classes: {missing}")
             if any(v <= 0 for v in d.values()):
                 raise ValueError(f"{name} values must be > 0")
+        if any(v <= 0 for v in self.max_order_notional_per_class.values()):
+            raise ValueError("max_order_notional_per_class values must be > 0")
+        if any(v <= 0 for v in self.strategy_max_orders_per_minute.values()):
+            raise ValueError("strategy_max_orders_per_minute values must be > 0")
+        if self.max_consecutive_losses and not self.loss_streak_pause_s:
+            raise ValueError("max_consecutive_losses needs loss_streak_pause_s > 0 (or set it to 0)")
         if any(v <= 0 for v in self.max_tick_age_s_by_class.values()):
             raise ValueError("max_tick_age_s_by_class values must be > 0")
         if not self.symbols:
@@ -79,6 +103,16 @@ class RiskConfig(_Strict):
 
     def tick_age_limit(self, ac: AssetClass) -> float:
         return self.max_tick_age_s_by_class.get(ac, self.max_tick_age_s)
+
+    def order_limit(self, symbol: str) -> Decimal:
+        """Single-order notional cap for symbol: smallest of global, class and symbol caps."""
+        s = self.symbols[symbol]
+        caps = [self.max_order_notional, self.max_order_notional_per_class.get(s.asset_class),
+                s.max_order_notional]
+        return min(c for c in caps if c is not None)
+
+    def strategy_rate_limit(self, strategy_id: str) -> int:
+        return self.strategy_max_orders_per_minute.get(strategy_id, self.max_orders_per_minute_per_strategy)
 
     def asset_limit(self, symbol: str) -> Decimal:
         s = self.symbols[symbol]

@@ -29,6 +29,7 @@ from fluyt.execution.journal import (
     OpenOrder,
     OrderJournal,
     fill_from_json,
+    order_from_json,
 )
 from fluyt.execution.logsink import LogSink
 from fluyt.execution.protocols import KillSwitch
@@ -49,6 +50,8 @@ def restore_gate(gate: RiskGate, st: JournalState) -> None:
             gate.on_fill(fill_from_json(rec["fill"]), bool(rec.get("order_done", True)))
         elif rec["t"] == "day":
             gate.reset_day(float(rec["ts"]), str(rec["day"]), Decimal(rec["sod_unrealized"]))
+        elif rec["t"] == "intent":
+            gate.note_order(order_from_json(rec["order"]).strategy_id, float(rec["ts"]))
 
 
 class Reconciler:

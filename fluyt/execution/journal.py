@@ -141,6 +141,7 @@ class OrderJournal:
             o = order_from_json(rec["order"])
             st.ids[o.client_order_id] = None
             st.open[o.client_order_id] = OpenOrder(o, float(rec["ts"]))
+            st.events.append(rec)  # replayed into the gate's rate-limit window (note_order)
         elif t == "fill":
             fill_from_json(rec["fill"])  # validate now, not halfway through a replay
             st.events.append(rec)

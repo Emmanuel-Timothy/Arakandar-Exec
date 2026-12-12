@@ -15,6 +15,8 @@ python -m fluyt run                                   # sim broker: simulated fi
 python -m fluyt run --broker binance                  # Binance SPOT TESTNET (paper config)
 python -m fluyt run --broker binance --test-order BTCUSD:buy:0.0001 --round-trip --exit-after-test
 python -m fluyt kill "reason"                         # from another terminal: halt all trading
+python -m fluyt reduce-only "reason"                  # exits only, no new entries (--off to lift)
+python -m fluyt run --reduce-only                     # start in reduce-only mode
 ```
 
 Forex/metals on OANDA: see [Forex and metals on OANDA](#forex-and-metals-on-oanda-fluytbrokersoanda-fluytfeedsoandapy).
@@ -78,6 +80,29 @@ closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead.
   (`/fail` if the executor died). Create a check at healthchecks.io (free) with that period, point
   its alerts at Telegram, and you hear about crashes, hangs and lost connectivity that the
   in-process Telegram alerts cannot report.
+
+### Entry guards (risk gate)
+
+Four checks that only ever block orders that open or grow a position. Orders that shrink one
+(exits, stop-losses, flatten) always pass them, and none of them makes the gate "halted", so they
+never trigger flatten-on-halt.
+- **Reduce-only** (`risk.reduce_only`, `risk.reduce_only_file`): only orders that shrink a
+  position pass; no new entries, no adding, no flips. `python -m fluyt reduce-only` creates the
+  file and a running Fluyt obeys it on the next order; `--off` deletes it. `run --reduce-only` or
+  `reduce_only: true` keep it on for the whole run. Alert while on.
+- **Exit cooldown** (`cooldown_after_exit_s`, default 60): after a symbol's position closes or
+  flips, no new entry in that symbol for this long.
+- **Losing-streak pause** (`max_consecutive_losses` default 3, `loss_streak_pause_s` default
+  3600): a round trip (flat to flat, partial exits included, fees counted) that loses money adds one
+  to the streak, anything else resets it. At the limit every new entry pauses. Alert while paused.
+- **Single-order cap**: `max_order_notional` (all symbols), tightened by
+  `max_order_notional_per_class` and a symbol's own `max_order_notional`; the smallest wins.
+- **Rate limits**: `max_orders_per_minute` (everything) and `max_orders_per_minute_per_strategy`
+  (default 30, overrides in `strategy_max_orders_per_minute`; the risk flatten is exempt).
+
+Cooldowns and the streak are computed from fill timestamps, so restarts rebuild them from the
+journal; recent order times come back from its intent records, so a crash-and-restart loop cannot
+reset the rate limits.
 
 ## Forex and metals on OANDA (`fluyt/brokers/oanda`, `fluyt/feeds/oanda.py`)
 

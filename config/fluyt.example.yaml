@@ -7,17 +7,27 @@ risk:
   max_position_notional_per_asset: {stock: 10000, fx: 20000, crypto: 5000, commodity: 10000}
   max_position_notional_per_class: {stock: 40000, fx: 50000, crypto: 15000, commodity: 25000}
   max_total_exposure: 100000
-  max_order_notional: 5000
+  max_order_notional: 5000   # fat-finger cap on any single new/adding order
+  max_order_notional_per_class: {}  # tighter by class, e.g. {crypto: 2000}; symbols may set their own
   max_daily_loss: 1000
   flatten_on_daily_loss: true
   max_tick_age_s: 5
   max_tick_age_s_by_class: {fx: 2, crypto: 2}
   max_clock_skew_s: 2
   duplicate_window_s: 2
-  max_orders_per_minute: 60
+  max_orders_per_minute: 60               # all strategies together
+  max_orders_per_minute_per_strategy: 30  # each strategy_id (risk flatten exempt)
+  strategy_max_orders_per_minute: {}      # per-strategy overrides, e.g. {ma_btc: 10}
   max_price_deviation_pct: 5
   kill_switch_file: /tmp/fluyt.KILL   # touch this file to halt all trading
   kill_switch_allows_reducing: false  # true lets flatten orders through while killed
+  # Reduce-only: exits only, no new entries or flips. python -m fluyt reduce-only [--off]
+  # creates/deletes the file (takes effect on the next order, no restart). run --reduce-only too.
+  reduce_only: false
+  reduce_only_file: state/fluyt.REDUCE_ONLY
+  cooldown_after_exit_s: 60    # after a symbol's position closes, no re-entry there for this long
+  max_consecutive_losses: 3    # this many losing round trips in a row (fees in) pause entries...
+  loss_streak_pause_s: 3600    # ...for this long. 0 disables either guard.
   persist_kill_switch: true  # an automatic trip also creates kill_switch_file: restarts stay halted
   day_rollover_utc: "00:00"  # daily loss limit resets at this UTC time
   symbols:

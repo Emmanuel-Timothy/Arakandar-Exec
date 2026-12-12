@@ -233,6 +233,7 @@ class Monitor:
     # ---- polled state ----------------------------------------------------------------------------
     def check_all(self) -> None:
         for name, fn in (("kill_switch", self._check_kill), ("daily_loss", self._check_loss),
+                         ("entry_guards", self._check_guards),
                          ("position_prices", self._check_position_prices),
                          ("feed_watchdog", self._check_feeds), ("self", self._check_self)):
             try:
@@ -263,6 +264,18 @@ class Monitor:
             return Alert("", C, "DAILY LOSS LIMIT HIT: new orders stopped",
                          f"Day PnL {self._gate.daily_pnl()}{limit}. Only reducing orders allowed. {then}")
         self.alerts.set_condition("daily_loss", hit, mk, "new trading day")
+
+    def _check_guards(self) -> None:
+        """Reduce-only and loss-streak pause (gates without these attributes are skipped)."""
+        ro = _get(self._gate, "reduce_only_reason")
+        self.alerts.set_condition("reduce_only", ro is not None, Alert(
+            "", W, "REDUCE-ONLY: new entries blocked",
+            f"{ro}. Exits still allowed. Lift: python -m fluyt reduce-only --off"), "reduce-only lifted")
+        pause = getattr(self._gate, "pause_reason", None)
+        pr = pause(self._clock()) if callable(pause) else None
+        self.alerts.set_condition("loss_streak", pr is not None, Alert(
+            "", W, "LOSING STREAK: new entries paused", f"{pr}. Exits still allowed."),
+            "loss-streak pause over")
 
     def _check_position_prices(self) -> None:
         now, cfg = self._clock(), self._cfg
