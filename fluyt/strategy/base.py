@@ -9,7 +9,7 @@ Rules for implementations:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import MappingProxyType
@@ -70,3 +70,7 @@ class Strategy(ABC):
 
     def on_fill(self, fill: Fill) -> None:  # noqa: B027 - optional hook
         """Called after a fill of one of this strategy's orders."""
+
+    def warm_up(self, bars: Sequence[Bar]) -> None:  # noqa: B027 - optional hook
+        """Live only, before the first live bar: completed historical bars (oldest first) so
+        indicators start primed. Must update state only; it can place no orders. Default: ignore."""

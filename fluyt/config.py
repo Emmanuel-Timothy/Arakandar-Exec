@@ -20,6 +20,7 @@ from fluyt.feeds.config import FeedsConfig
 from fluyt.instruments import Instrument
 from fluyt.models import AssetClass, TradingMode
 from fluyt.monitoring.config import MonitoringConfig
+from fluyt.strategy.config import StrategyConfig
 
 _Pos = Field(gt=0)
 
@@ -88,6 +89,7 @@ class AppConfig(_Strict):
     binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
     monitoring: MonitoringConfig = MonitoringConfig()
     backtest: BacktestConfig = BacktestConfig()  # simulation only; never read by live code
+    strategies: dict[str, StrategyConfig] = {}  # name -> strategy; live only when enabled
 
     @model_validator(mode="after")
     def _live_guard(self) -> "AppConfig":
@@ -106,6 +108,14 @@ class AppConfig(_Strict):
                         if i.quote_ccy != self.base_currency and i.quote_ccy not in self.feeds.fx})
         if no_fx:
             raise ValueError(f"no feeds.fx rate to {self.base_currency} for quote currencies: {no_fx}")
+        return self
+
+    @model_validator(mode="after")
+    def _strategies(self) -> "AppConfig":
+        for name, s in self.strategies.items():
+            sym = s.params.get("symbol")
+            if sym is not None and sym not in self.instruments:
+                raise ValueError(f"strategies.{name}: symbol {sym!r} not in instruments")
         return self
 
     @property

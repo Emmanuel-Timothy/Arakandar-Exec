@@ -100,3 +100,25 @@ backtest:
   binance_data_url: https://data-api.binance.vision   # public mainnet market data, no keys
   http_timeout_s: 10
   http_retries: 5
+
+# Strategies. `python -m fluyt run` starts every entry with enabled: true (use --no-strategies to
+# skip); orders go through the one executor and the risk gate. Backtest any entry by name:
+#   python -m fluyt.backtest run --strategy ma_btc --start 2025-01-01 --end 2025-12-31
+strategies:
+  ma_btc:
+    spec: fluyt.strategies:MACrossover   # long-only SMA crossover: PIPELINE TEST, not for profit
+    params:
+      symbol: BTCUSD
+      fast: 20            # bars
+      slow: 50            # bars
+      qty: "0.001"        # BTC per entry (~100 USD); multiple of lot_step, above 5 USDT min notional
+      lot_step: "0.00001" # BTCUSDT LOT_SIZE step; sells are rounded down to it
+      buy_fee_in_base: true  # Binance takes the buy fee in BTC (false if you pay fees in BNB)
+      strategy_id: mac    # prefix of client order ids: mac-<random run id>-<seq>
+    enabled: false        # set true to trade it in paper/testnet runs
+    interval: 1h          # 1m makes a quick pipeline check (crossovers every hour or so)
+    host_mode: process    # strategy runs in its own worker process, off the event loop
+    host_timeout_s: 5
+    max_consecutive_errors: 3
+    warmup_bars: 60       # >= slow, so it can trade from the first live bar; 0 = warm up live
+    warmup_url: https://testnet.binance.vision   # SAME network as feeds.binance.ws_url

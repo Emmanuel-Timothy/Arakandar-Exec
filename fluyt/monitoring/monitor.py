@@ -158,6 +158,15 @@ class Monitor:
                     str(d.get("reason", ""))), cooldown_s=60)
         elif event == "executor_stopped":
             n(Alert("executor_stopped", W, "Executor stopped", "No orders are being processed."))
+        elif event == "strategy_stopped":
+            n(Alert(f"strategy_stopped:{d.get('name')}", C, f"Strategy {d.get('name')} STOPPED",
+                    f"{d.get('reason', '')}. It places no more orders; its position is NOT closed."))
+        elif event == "strategy_warmup_failed":
+            n(Alert(f"strategy_warmup:{d.get('name')}", W, f"Strategy {d.get('name')} warm-up failed",
+                    f"{d.get('error', '')}. It warms up on live bars instead (trades later)."))
+        elif event == "strategy_started":
+            n(Alert(f"strategy_started:{d.get('name')}", I, f"Strategy {d.get('name')} started",
+                    f"id={d.get('strategy_id')} run={d.get('run_id')} interval={d.get('interval')}"))
         elif event == "executor_started":
             live = bool(d.get("live"))
             n(Alert("executor_started", W if live else I,
