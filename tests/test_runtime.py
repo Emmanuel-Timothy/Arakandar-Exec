@@ -279,3 +279,63 @@ def test_cli_kill_writes_sentinel(tmp_path):
 def test_parser_defaults_to_sim():
     a = build_parser().parse_args(["run"])
     assert isinstance(a, argparse.Namespace) and a.broker is BrokerKind.SIM and not a.confirm_live
+
+
+# ---- strategies in `run` ----------------------------------------------------------------------
+def _strategies(**boom: Any) -> dict[str, Any]:
+    return {
+        "mac": {"spec": "fluyt.strategies:MACrossover", "enabled": True, "interval": "1s",
+                "params": {"fast": 2, "slow": 3}, "host_mode": "process"},
+        "boom": {"spec": "tests.fixtures.strategies:Boom", "enabled": True, "interval": "1s",
+                 "host_mode": "inline", "max_consecutive_errors": 1, **boom},
+        "off": {"spec": "fluyt.strategies:MACrossover"},
+    }
+
+
+def _run_for(app: AppConfig, rt: Runtime, argv: list[str], seconds: float) -> int:
+    import os
+    import signal
+
+    async def go() -> int:
+        asyncio.get_running_loop().call_later(seconds, os.kill, os.getpid(), signal.SIGINT)
+        return await run(app, build_parser().parse_args(argv), runtime=rt)
+
+    return asyncio.run(go())
+
+
+class StreamingWs(FakeWs):
+    """A tick every 50 ms, forever."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.n = 0
+
+    async def recv(self) -> Any:
+        await asyncio.sleep(0.05)
+        self.n += 1
+        return bt("USDCUSDT", "0.9999", "1.0001") if self.n % 2 else bt("BTCUSDT", "100.9", "101")
+
+
+def test_run_starts_enabled_strategies_and_reports_a_stopped_one(tmp_path):
+    app = mk_app(tmp_path, strategies=_strategies())
+    rt = Runtime(app, env={}, alert_sinks=[LogAlertSink()],
+                 feed_connect=FakeConnect([StreamingWs()]))
+    assert _run_for(app, rt, ["run"], 3.5) == EXIT_OK
+    ev = events(tmp_path)
+    assert ev.count("strategy_started") == 2  # "off" is not enabled
+    assert ev.count("strategy_stopped") == 1  # boom raised on its first bar; mac kept running
+    assert "runtime_stopped" in ev and not rt.kill.is_tripped
+
+
+def test_run_no_strategies_flag(tmp_path):
+    app = mk_app(tmp_path, strategies=_strategies())
+    rt = mk_rt(tmp_path, app=app)
+    assert _run_for(app, rt, ["run", "--no-strategies"], 0.5) == EXIT_OK
+    assert "strategy_started" not in events(tmp_path)
+
+
+def test_run_refuses_bad_strategy_config(tmp_path):
+    app = mk_app(tmp_path, strategies=_strategies(spec="nope.mod:X"))
+    rt = mk_rt(tmp_path, app=app)
+    with pytest.raises(StartupError, match="strategies"):
+        asyncio.run(run(app, build_parser().parse_args(["run"]), runtime=rt))

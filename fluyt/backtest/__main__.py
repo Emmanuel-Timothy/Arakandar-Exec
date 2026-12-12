@@ -2,6 +2,8 @@
   python -m fluyt.backtest download --symbols BTCUSD --interval 1h --start 2025-01-01 --end 2025-12-31
   python -m fluyt.backtest run --strategy my.module:MyStrategy --symbols BTCUSD --interval 1h \
       --start 2025-01-01 --end 2025-12-31 [--out results/run1]
+  python -m fluyt.backtest run --strategy ma_btc --start 2025-01-01 --end 2025-12-31
+      (a name from the config's `strategies:` section: its params, interval and symbol are used)
 Config from --config or FLUYT_CONFIG (default config/fluyt.yaml). FLUYT_MODE is irrelevant: a
 backtest never touches a real broker."""
 from __future__ import annotations
@@ -18,12 +20,18 @@ from pathlib import Path
 from fluyt.backtest.data import load_bars
 from fluyt.backtest.download import download, parse_date
 from fluyt.backtest.engine import run_backtest_sync, utc
-from fluyt.config import load_config
+from fluyt.config import AppConfig, load_config
 from fluyt.strategy.host import StrategyFactory
 
 
-def load_strategy(spec: str) -> StrategyFactory:
-    """'package.module:Name' -> zero-arg callable returning a Strategy."""
+def load_strategy(spec: str, app: AppConfig | None = None) -> StrategyFactory:
+    """A `strategies:` name from the config (its params applied), or 'package.module:Name' ->
+    zero-arg callable returning a Strategy."""
+    if app is not None and spec in app.strategies:
+        try:
+            return app.strategies[spec].factory()
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
     mod, _, attr = spec.partition(":")
     if not mod or not attr:
         raise SystemExit(f"--strategy must be module:Name, got {spec!r}")
@@ -36,8 +44,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("download", "run"):
         s = sub.add_parser(name)
-        s.add_argument("--symbols", required=True, help="comma-separated internal symbols")
-        s.add_argument("--interval", default="1h")
+        s.add_argument("--symbols", required=name == "download",
+                       help="comma-separated internal symbols (run: default = the strategy's)")
+        s.add_argument("--interval", default=None,
+                       help="default: the config strategy's interval, else 1h")
         s.add_argument("--start", required=True, type=parse_date)
         s.add_argument("--end", required=True, type=parse_date, help="inclusive UTC day")
         if name == "download":
@@ -48,7 +58,12 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     app = load_config(a.config)
-    symbols = [s.strip() for s in a.symbols.split(",") if s.strip()]
+    scfg = app.strategies.get(getattr(a, "strategy", "") or "")
+    a.interval = a.interval or (scfg.interval if scfg else "1h")
+    factory = load_strategy(a.strategy, app) if a.cmd == "run" else None
+    symbols = [s.strip() for s in (a.symbols or "").split(",") if s.strip()]
+    if not symbols and factory is not None:
+        symbols = list(factory().symbols)
     if a.cmd == "download":
         summary = asyncio.run(download(app, symbols, a.interval, a.start, a.end, overwrite=a.overwrite))
         for w in summary.written:
@@ -60,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     for sym, g in data.gaps.items():
         if g:
             print(f"WARNING {sym}: {g} missing {a.interval} bars in range", file=sys.stderr)
-    res = run_backtest_sync(app, load_strategy(a.strategy), data.bars)
+    assert factory is not None
+    res = run_backtest_sync(app, factory, data.bars)
     m = res.metrics.to_dict()
     print(json.dumps(m, indent=2))
     if res.halted:

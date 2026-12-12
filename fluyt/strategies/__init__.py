@@ -1,0 +1,5 @@
+"""Concrete strategies. Each implements fluyt.strategy.Strategy and runs unchanged in backtests
+and live (via StrategyHost -> OrderFactory -> the ONE executor -> risk gate)."""
+from fluyt.strategies.ma_crossover import MACrossover
+
+__all__ = ["MACrossover"]

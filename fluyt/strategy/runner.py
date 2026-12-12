@@ -52,7 +52,9 @@ class StrategyRunner:
         """Host must be started. Returns when the strategy is stopped for errors."""
         self._symbols = set(self.host.symbols)
         q = self._ticks.subscribe()
-        poll = min(1.0, self.builder.interval_s / 2)
+        # Short poll: a bar closed by flush() carries tick_ts=end_ts, and the risk gate rejects
+        # orders whose tick is older than max_tick_age_s (2s for crypto).
+        poll = min(0.25, self.builder.interval_s / 2)
         try:
             while self.stopped_reason is None:
                 try:

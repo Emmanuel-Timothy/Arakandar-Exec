@@ -1,11 +1,13 @@
 """Fluyt entry point.
 
   python -m fluyt check [--broker sim|binance]       validate config + env, no network
-  python -m fluyt run   [--broker sim|binance] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
+  python -m fluyt run   [--broker sim|binance] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
   python -m fluyt kill  [reason]                     halt all trading (touches the kill file)
 
 Paper is the default. --broker binance uses the Binance TESTNET unless the config is live, and a
 live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
+`run` starts every `strategies:` entry with enabled: true (orders go through the one executor and
+the risk gate); --no-strategies starts none.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from fluyt.manual import (
     DEFAULT_MAX_NOTIONAL, DEFAULT_SLIPPAGE_PCT, ManualOrderError, ManualOrderSpec, place_test_order,
 )
 from fluyt.runtime import BrokerKind, Runtime, StartupError, preflight
+from fluyt.strategy.live import StrategySet
 
 log = logging.getLogger("fluyt")
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_TEST_FAILED = 0, 1, 2, 3
@@ -65,6 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="start feeds, risk gate, monitoring, broker and executor")
     broker_args(r)
+    r.add_argument("--no-strategies", action="store_true",
+                   help="do not start the enabled strategies from the config")
     r.add_argument("--test-order", metavar="SYMBOL:SIDE:QTY",
                    help="MANUAL TEST: once the price is fresh, submit one tiny LIMIT IOC order "
                         "through the executor (paper/testnet only), e.g. BTCUSD:buy:0.0002")
@@ -125,6 +130,12 @@ async def run(app: AppConfig, args: argparse.Namespace, env: Mapping[str, str] |
         raise ManualOrderError("manual test orders are disabled in live mode")
     rt = runtime or Runtime(app, args.broker, env=env, confirm_live=args.confirm_live)
     log.warning("Fluyt starting: mode=%s broker=%s venue=%s", rt.mode, args.broker.value, rt.venue)
+    strategies: StrategySet | None = None
+    if not getattr(args, "no_strategies", False) and any(s.enabled for s in app.strategies.values()):
+        try:  # validates specs/params before anything connects
+            strategies = StrategySet(app, rt.executor, rt.feeds.book, rt.gate, rt.sink, rt.feeds.fx.rate)
+        except ValueError as e:
+            raise StartupError(f"strategies: {e}") from None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -142,7 +153,8 @@ async def run(app: AppConfig, args: argparse.Namespace, env: Mapping[str, str] |
         if spec is not None:
             test = asyncio.create_task(_test_order(rt, spec, args), name="fluyt-test-order")
             waits.add(test)  # type: ignore[arg-type]
-        # Strategy runners (backtested first) plug in here later, submitting via rt.executor.
+        if strategies is not None:  # each runner submits only via rt.executor (risk gate first)
+            waits.update(await strategies.start())  # type: ignore[arg-type]
         while True:
             done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
             if stop.is_set():
@@ -153,6 +165,9 @@ async def run(app: AppConfig, args: argparse.Namespace, env: Mapping[str, str] |
                 rt.kill.trip(f"executor task ended: {exc!r}")
                 code = EXIT_ERROR
                 break
+            for t in [t for t in done if strategies is not None and strategies.by_task(t)]:
+                waits.discard(t)
+                strategies.stopped(t)  # type: ignore[union-attr]  # alerts; others keep running
             if test is not None and test in done:
                 waits.discard(test)  # type: ignore[arg-type]
                 code = test.result()
@@ -163,6 +178,8 @@ async def run(app: AppConfig, args: argparse.Namespace, env: Mapping[str, str] |
             if w is not rt.executor_task:
                 w.cancel()
     finally:
+        if strategies is not None:
+            await strategies.close()  # no new orders before the executor stops
         await rt.shutdown("signal" if stop.is_set() else "exit")
     if rt.kill.is_tripped:
         log.critical("kill switch is TRIPPED: %s", rt.kill.reason)

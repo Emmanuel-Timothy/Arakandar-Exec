@@ -32,6 +32,11 @@ def _w_on_bar(bar: Bar, view: PortfolioView) -> list[OrderIntent]:
     return list(_worker_strategy.on_bar(bar, view))
 
 
+def _w_warm_up(bars: list[Bar]) -> None:
+    assert _worker_strategy is not None
+    _worker_strategy.warm_up(bars)
+
+
 def _w_on_fill(fill: Fill) -> None:
     assert _worker_strategy is not None
     _worker_strategy.on_fill(fill)
@@ -82,6 +87,15 @@ class StrategyHost:
                 raise StrategyError(f"on_fill raised: {e!r}") from e
         else:
             await self._call(_w_on_fill, fill)
+
+    async def warm_up(self, bars: list[Bar]) -> None:
+        if self._inline is not None:
+            try:
+                self._inline.warm_up(bars)
+            except Exception as e:  # noqa: BLE001
+                raise StrategyError(f"warm_up raised: {e!r}") from e
+        else:
+            await self._call(_w_warm_up, list(bars), timeout=self.timeout_s + 30)
 
     async def close(self) -> None:
         if self._pool is not None:

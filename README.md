@@ -157,6 +157,33 @@ class MyStrategy(Strategy):
 - Live: `StrategyRunner(host, factory, executor, feeds.book, gate, interval_s)` builds bars from
   `PriceBook` ticks (`BarBuilder`) and sends orders only through `executor.submit`. A strategy that
   errors `max_consecutive_errors` times in a row is stopped.
+- Optional `warm_up(bars)`: live only, completed history fed before the first live bar (state only,
+  no orders).
+
+### Configured strategies (`strategies:` in the config)
+
+`python -m fluyt run` starts every entry with `enabled: true` (paper / testnet by default; skip
+with `--no-strategies`). Each gets its own `StrategyHost`, a fresh random `run_id` (order ids never
+repeat across restarts) and a `StrategyRunner` that submits only via the executor. A runner that
+stops raises a critical alert; its open position is NOT closed. A bad spec or bad params refuse
+startup before anything connects. Backtest an entry by name (params, interval, symbol from the
+config): `python -m fluyt.backtest run --strategy ma_btc --start ... --end ...`.
+
+Warm-up (`warmup_bars`, `warmup_url`): fetches that many completed klines at start so indicators
+are primed. `warmup_url` must be the same network as `feeds.binance.ws_url` (testnet history for
+testnet prices; startup refuses a mix). A failed warm-up alerts and the strategy warms up on live
+bars instead. Historical prices are converted at the current FX rate.
+
+### MA crossover (`fluyt/strategies/ma_crossover.py`) - pipeline test strategy
+
+Long-only SMA crossover on one symbol (example config: BTCUSD, 1h, fast 20 / slow 50, 0.001 BTC).
+Buys `qty` at MARKET when fast crosses above slow while flat; sells what it holds when fast < slow
+(retried each bar until filled; a missed entry is not chased). It tracks its own position from its
+fills, so it never sells inventory it did not buy, and with `buy_fee_in_base` it subtracts the BTC
+taken as Binance buy commission and rounds sells down to `lot_step`. Not meant to make money.
+
+For a quick end-to-end testnet check set `interval: 1m` and `enabled: true`, then
+`python -m fluyt run --broker binance` (or `--broker sim`).
 
 ## Backtesting (`fluyt/backtest`)
 
