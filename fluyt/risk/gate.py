@@ -12,7 +12,8 @@ Lifecycle the executor must follow:
     state unknown after timeout             -> trip kill switch, call neither hook
     feed ticks for held symbols             -> gate.update_price(symbol, price, ts)
     broker reconciliation                   -> gate.sync_positions(positions)
-    trading-day rollover                    -> gate.reset_day(now)
+    trading-day rollover                    -> gate.reset_day(now, day)   (runtime, journaled)
+    restart                                 -> restore_state() + journal replay (reconcile.py)
 """
 from __future__ import annotations
 
@@ -21,7 +22,15 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from fluyt.config import RiskConfig
-from fluyt.models import AssetClass, Fill, Order, OrderType, Position, RiskDecision, Side
+from fluyt.models import (
+    AssetClass,
+    Fill,
+    Order,
+    OrderType,
+    Position,
+    RiskDecision,
+    Side,
+)
 from fluyt.risk.kill_switch import KillSwitch
 
 ZERO = Decimal(0)
@@ -75,6 +84,7 @@ class RiskGate:
         self.realized_today: Decimal = ZERO
         self._sod_unrealized: Decimal = ZERO
         self._daily_halt: str | None = None
+        self.day: str | None = None  # trading-day key of the last reset_day (persisted)
 
     # ---------- state ----------
 
@@ -96,6 +106,10 @@ class RiskGate:
             return m[0]
         p = self.positions.get(symbol)
         return p.avg_price if p is not None and p.avg_price > 0 else None
+
+    def mark_price(self, symbol: str) -> Decimal | None:
+        """Latest mark (or avg entry price if no mark yet) in base currency."""
+        return self._mark(symbol)
 
     def unrealized(self) -> Decimal:
         total = ZERO
@@ -181,11 +195,37 @@ class RiskGate:
         }
         self._check_daily_loss()
 
-    def reset_day(self, now: float) -> None:
-        """Start a new trading day. Clears the daily-loss halt; never clears the kill switch."""
+    def reset_day(self, now: float, day: str | None = None,
+                  sod_unrealized: Decimal | None = None) -> Decimal:
+        """Start a new trading day. Clears the daily-loss halt; never clears the kill switch.
+        sod_unrealized is given only when replaying a journaled rollover. Returns the start-of-day
+        unrealized PnL used (journaled so a restart rebuilds the same day PnL)."""
         self.realized_today = ZERO
-        self._sod_unrealized = self.unrealized()
+        self._sod_unrealized = self.unrealized() if sod_unrealized is None else sod_unrealized
         self._daily_halt = None
+        self.day = day
+        return self._sod_unrealized
+
+    def export_state(self) -> dict[str, object]:
+        """What survives a restart: positions and today's PnL baseline. Pending reservations do
+        not (in-flight orders are reconciled with the broker instead)."""
+        return {"day": self.day, "realized_today": str(self.realized_today),
+                "sod_unrealized": str(self._sod_unrealized),
+                "positions": [{"symbol": p.symbol, "ac": p.asset_class.value, "qty": str(p.qty),
+                               "avg": str(p.avg_price)} for p in self.positions.values() if p.qty]}
+
+    def restore_state(self, st: dict[str, object]) -> None:
+        """Inverse of export_state. Only at startup, before any order. Re-derives the daily halt."""
+        rows = st.get("positions") or []
+        assert isinstance(rows, list)
+        self.positions = {r["symbol"]: Position(r["symbol"], AssetClass(r["ac"]), Decimal(r["qty"]),
+                                                Decimal(r["avg"])) for r in rows}
+        self.realized_today = Decimal(str(st.get("realized_today", "0")))
+        self._sod_unrealized = Decimal(str(st.get("sod_unrealized", "0")))
+        day = st.get("day")
+        self.day = None if day is None else str(day)
+        self._daily_halt = None
+        self._check_daily_loss()
 
     def flatten_orders(self, now: float) -> list[Order]:
         """Market orders closing every open position. Cancel pending orders first or these

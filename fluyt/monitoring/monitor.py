@@ -167,6 +167,31 @@ class Monitor:
         elif event == "strategy_started":
             n(Alert(f"strategy_started:{d.get('name')}", I, f"Strategy {d.get('name')} started",
                     f"id={d.get('strategy_id')} run={d.get('run_id')} interval={d.get('interval')}"))
+        elif event == "journal_error":
+            n(Alert("journal_error", C, "Order journal write FAILED; kill switch tripped",
+                    f"{d.get('error', '')}. Orders are not sent without a durable record. "
+                    "Check disk space / permissions on executor.journal_path."))
+        elif event == "order_late_resolved":
+            f = d.get("fill")
+            what = f"filled {f.qty} @ {f.price}" if f is not None else "not filled"
+            n(Alert(f"late_resolved:{cid}", W, f"Unresolved order now known: {what}",
+                    f"{d.get('reason', '')}. Risk gate updated. Kill switch stays tripped until "
+                    "you reset it.", data={"order": cid, "symbol": o.symbol if o else "?"}))
+        elif event == "reconcile_failed":
+            n(Alert(f"reconcile_failed:{cid}", W, "Still cannot confirm an order with the broker",
+                    str(d.get("error", "")), data={"order": cid}), cooldown_s=600)
+        elif event == "position_mismatch":
+            n(Alert("position_mismatch", C, "Positions do NOT match broker balances",
+                    f"{d.get('mismatches')}. Kill switch tripped. Check the account before resetting."))
+        elif event == "reconciler_error":
+            n(Alert("reconciler_error", W, "Order/position reconciler error",
+                    str(d.get("error", ""))), cooldown_s=600)
+        elif event == "heartbeat_failed":
+            n(Alert("heartbeat_failed", W, "External heartbeat ping failing",
+                    f"{d.get('error', '')}. The dead-man service may alert soon."), cooldown_s=1800)
+        elif event == "day_rollover":
+            n(Alert(f"day_rollover:{d.get('day')}", I, f"New trading day {d.get('day')}",
+                    "Daily loss limit reset."))
         elif event == "executor_started":
             live = bool(d.get("live"))
             n(Alert("executor_started", W if live else I,

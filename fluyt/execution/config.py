@@ -5,6 +5,8 @@ Flatten-on-daily-loss comes from risk.flatten_on_daily_loss.
 """
 from __future__ import annotations
 
+from decimal import Decimal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -20,4 +22,15 @@ class ExecutorConfig(BaseModel):
     flatten_on_kill: bool = False  # also needs risk.kill_switch_allows_reducing: true
     kill_poll_s: float = Field(default=0.1, gt=0)  # how often the kill switch / sentinel is polled
     log_path: str = "logs/executor.jsonl"
+    # Durable order journal (client ids, in-flight orders, fills, day rollovers). Losing or
+    # sharing this file between two running instances defeats restart safety.
+    journal_path: str = "state/orders.jsonl"
+    journal_fsync: bool = True
+    reconcile_interval_s: float = Field(default=15.0, gt=0)  # retry unresolved orders this often
+    restart_settle_s: float = Field(default=10.0, ge=0)  # min order age before "not found" is final
+    position_check_s: float = Field(default=300.0, gt=0)  # compare gate positions to broker balances
+    # Broker may hold up to this % less than the gate (e.g. Binance takes buy fees in the coin).
+    position_tolerance_pct: Decimal = Field(default=Decimal("1"), ge=0, lt=100)
+    # ...or a shortfall worth less than this (base ccy): rounding dust left after sells.
+    position_dust_notional: Decimal = Field(default=Decimal("2"), ge=0)
     log_queue_maxsize: int = Field(default=10_000, gt=0)

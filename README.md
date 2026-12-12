@@ -27,6 +27,7 @@ Environment variables (never put these in the config file; they are never logged
 | `FLUYT_CONFIG` | optional config path (default `config/fluyt.yaml`, or `--config`) |
 | `FLUYT_MODE=paper` | optional: forces paper whatever the file says |
 | `FLUYT_LOG_LEVEL` | optional, default `INFO` |
+| `FLUYT_HEARTBEAT_URL` | optional (required with `monitoring.heartbeat_required: true`): dead-man ping URL, e.g. a healthchecks.io check |
 
 Brokers: `--broker sim` (default) fills in-process at the feed price, so nothing leaves the
 machine. `--broker binance` talks to the Binance testnet unless the config is live.
@@ -48,8 +49,33 @@ Exit codes: 0 ok, 1 runtime error, 2 refused to start (config/env/safety), 3 tes
 
 Testnet notes: the default `feeds.fx.USDT` rate comes from the `USDCUSDT` testnet book. If the
 testnet doesn't list that pair, prices stay unpublished and every order is rejected as stale (fail
-closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead. The risk gate starts flat
-each run: it does not read existing testnet balances.
+closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead.
+
+### Restart safety
+
+- **Order journal** (`executor.journal_path`, default `state/orders.jsonl`): every approved order is
+  written and fsynced *before* it goes to the broker, then its fill/outcome after. On start the
+  risk gate's positions and today's PnL are rebuilt from it, and no client order id is ever reused
+  (Binance only rejects duplicate ids among *open* orders). The file is locked: a second Fluyt on
+  the same journal is refused. Unreadable journal: refuses to start. Journal write fails: the order
+  is not sent and the kill switch trips. Keep this file; deleting it resets positions to flat.
+- **Crash recovery**: orders that were in flight when the process died are looked up at the broker
+  (after `restart_settle_s`). Filled: applied to the gate. Not there: released. Still unknown: kill
+  switch trips. The background reconciler (`reconcile_interval_s`) keeps asking about any order
+  left unknown after a timeout and applies a late fill when it shows up (alert; the kill switch
+  stays tripped until you reset it).
+- **Position check** (Binance): at start and every `position_check_s`, the bot's positions are
+  compared with the account balances. The account holding *less* than the bot believes (beyond
+  `position_tolerance_pct` / `position_dust_notional`) trips the kill switch. Holding *more* is
+  fine: the bot only tracks what it bought, not coins already in the account.
+- **Kill switch persists**: an automatic trip also creates `risk.kill_switch_file`, so a restart
+  stays halted until you delete it.
+- **Daily loss limit** resets at `risk.day_rollover_utc` (default 00:00 UTC), journaled, and is not
+  reset by restarting.
+- **Heartbeat**: with `FLUYT_HEARTBEAT_URL` set, Fluyt pings it every `heartbeat_interval_s`
+  (`/fail` if the executor died). Create a check at healthchecks.io (free) with that period, point
+  its alerts at Telegram, and you hear about crashes, hangs and lost connectivity that the
+  in-process Telegram alerts cannot report.
 
 ## Executor (`fluyt/execution`)
 

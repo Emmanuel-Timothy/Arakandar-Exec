@@ -79,6 +79,7 @@ class FakeBinance:
         self.orders: dict[str, dict[str, Any]] = {}  # cid -> order record
         self.headers: dict[str, str] = {"X-MBX-USED-WEIGHT-1M": "10"}
         self.order_limit = 100
+        self.balances: dict[str, tuple[str, str]] = {"BTC": ("1", "0"), "USDT": ("10000", "0")}
 
     def params(self, req: httpx.Request) -> dict[str, str]:
         raw = req.content.decode() if req.method == "POST" else req.url.query.decode()
@@ -126,6 +127,9 @@ class FakeBinance:
             ])
         if path == "/api/v3/openOrders":
             return self.json(400, {"code": -2011, "msg": "Unknown order sent."})
+        if path == "/api/v3/account":
+            return self.json(200, {"balances": [{"asset": a, "free": f, "locked": lk}
+                                                for a, (f, lk) in self.balances.items()]})
         return self.json(404, {"code": -1, "msg": "no route"})
 
     def fill_response(self, p: dict[str, str], executed: str | None = None,
@@ -685,6 +689,24 @@ def test_cancel_all_every_symbol_ignores_no_open_orders() -> None:
         with pytest.raises(TransientBrokerError, match="1 symbol"):
             await b.cancel_all()
         assert len(fake.sent("/api/v3/openOrders", "DELETE")) == 4  # still tried the other symbol
+        await b.close()
+    run(go())
+
+
+def test_get_balances_signed_and_summed() -> None:
+    async def go() -> None:
+        b, fake, *_ = await started()
+        fake.balances = {"BTC": ("0.5", "0.25"), "USDT": ("10", "0")}
+        bal = await b.get_balances()
+        assert bal == {"BTC": Decimal("0.75"), "USDT": Decimal("10")}
+        [req] = fake.sent("/api/v3/account", "GET")
+        p = fake.params(req)
+        assert "signature" in p and p["omitZeroBalances"] == "true"
+        assert b.balance_asset("BTCUSD") == "BTC" and b.balance_asset("AAPL") is None
+        fake.script[("GET", "/api/v3/account")] = [lambda r: fake.json(200, {"balances": [
+            {"asset": "BTC", "free": "x", "locked": "0"}]})]
+        with pytest.raises(TransientBrokerError):
+            await b.get_balances()
         await b.close()
     run(go())
 

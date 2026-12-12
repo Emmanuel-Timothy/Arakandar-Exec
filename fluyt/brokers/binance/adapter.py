@@ -303,6 +303,26 @@ class BinanceBroker:
         if errors:
             raise TransientBrokerError(f"cancel_all failed for {len(errors)} symbol(s): {errors[0]}")
 
+    # ---- holdings (fluyt.execution.broker.BalanceSource) ---------------------------------
+    def balance_asset(self, symbol: str) -> str | None:
+        """Asset whose account balance backs a position in this internal symbol (e.g. BTC)."""
+        inst = self._inst.get(symbol)
+        return inst.base_asset if inst is not None else None
+
+    async def get_balances(self) -> dict[str, Decimal]:
+        """Total (free + locked) holding per asset. Read-only, safe to repeat."""
+        data = await self._read("GET", "/api/v3/account", {"omitZeroBalances": "true"},
+                                signed=True, weight=20)
+        if not isinstance(data, dict) or not isinstance(data.get("balances"), list):
+            raise TransientBrokerError("account response without balances")
+        out: dict[str, Decimal] = {}
+        try:
+            for b in data["balances"]:
+                out[str(b["asset"])] = self._dec(b["free"]) + self._dec(b["locked"])
+        except (KeyError, TypeError, BinanceUnknownStatus) as e:
+            raise TransientBrokerError(f"unparseable account balances: {e!r}") from None
+        return out
+
     # ---- order building / parsing -----------------------------------------------------
     def _order_params(self, o: Order, inst: Instrument) -> dict[str, str]:
         vs = inst.venue_symbol

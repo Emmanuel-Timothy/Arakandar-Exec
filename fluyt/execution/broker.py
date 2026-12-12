@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from typing import Protocol, TypeVar
 
 from fluyt.models import Fill, Order
@@ -36,6 +37,18 @@ class Broker(Protocol):
         ...
 
     async def cancel_all(self) -> None: ...
+
+
+class BalanceSource(Protocol):
+    """Optional broker capability: account holdings, used to verify the risk gate's positions."""
+
+    def balance_asset(self, symbol: str) -> str | None:
+        """Asset backing a position in this internal symbol, or None if not this broker's."""
+        ...
+
+    async def get_balances(self) -> dict[str, Decimal]:
+        """Total holding per asset (free + locked)."""
+        ...
 
 
 async def call_with_retry(

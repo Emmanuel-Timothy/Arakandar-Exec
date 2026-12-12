@@ -1,7 +1,12 @@
 """The single order executor.
 
 ORDER PATH: every order goes submit() -> one queue -> one consumer task -> checks -> risk gate
--> broker. Nothing else holds the broker. Orders are processed strictly one at a time.
+-> journal intent (fsync) -> broker. Nothing else holds the broker. Orders are processed strictly
+one at a time.
+
+With a journal (fluyt.execution.journal): an approved order is written to disk BEFORE it is sent
+and its outcome after, so a restart never reuses a client_order_id and knows which orders were
+in flight. If the journal cannot be written the order is not sent and the kill switch trips.
 """
 from __future__ import annotations
 
@@ -9,7 +14,7 @@ import asyncio
 import itertools
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -18,6 +23,7 @@ from fluyt.execution.broker import (
     Broker, BrokerError, BrokerOrderNotFound, TransientBrokerError, call_with_retry,
 )
 from fluyt.execution.config import ExecutorConfig
+from fluyt.execution.journal import OrderJournal
 from fluyt.execution.logsink import LogSink
 from fluyt.execution.protocols import KillSwitch, PriceSource, RiskGate
 from fluyt.models import Fill, Order
@@ -55,6 +61,7 @@ class OrderExecutor:
     def __init__(self, cfg: ExecutorConfig, risk_gate: RiskGate, broker: Broker,
                  prices: PriceSource, kill_switch: KillSwitch, sink: LogSink, *,
                  live: bool = False, flatten_on_daily_loss: bool = False,
+                 journal: OrderJournal | None = None, seen_ids: Iterable[str] = (),
                  clock: Callable[[], float] = time.time) -> None:
         if broker.is_live and not live:
             raise RuntimeError("live broker given but config is not live (mode: live + live_confirmed)")
@@ -65,15 +72,22 @@ class OrderExecutor:
         self._seq = itertools.count()
         self._pending_normal = 0
         self._seen: OrderedDict[str, None] = OrderedDict()
+        for cid in seen_ids:  # every id ever sent (from the journal): never reused after restart
+            self._remember(cid)
+        self._journal = journal
+        self.current_cid: str | None = None  # order being processed now (None when idle)
+        self.processed = 0      # orders taken off the queue (reconciler consistency check)
         self._running = False
         self._stopping = False
         self._halt_flattened = False
 
     @classmethod
     def from_config(cls, app: AppConfig, risk_gate: RiskGate, broker: Broker, prices: PriceSource,
-                    kill_switch: KillSwitch, sink: LogSink) -> OrderExecutor:
+                    kill_switch: KillSwitch, sink: LogSink, *, journal: OrderJournal | None = None,
+                    seen_ids: Iterable[str] = ()) -> OrderExecutor:
         return cls(app.executor, risk_gate, broker, prices, kill_switch, sink, live=app.is_live,
-                   flatten_on_daily_loss=app.risk.flatten_on_daily_loss)
+                   flatten_on_daily_loss=app.risk.flatten_on_daily_loss, journal=journal,
+                   seen_ids=seen_ids)
 
     # ---- public API -------------------------------------------------------------------
     def submit(self, order: Order) -> asyncio.Future[ExecutionReport]:
@@ -130,11 +144,15 @@ class OrderExecutor:
                     self._finish(item, ExecutionReport(item.order, ExecStatus.REJECTED,
                                                        "executor stopping"))
                     continue
+                self.processed += 1
+                self.current_cid = item.order.client_order_id
                 try:
                     report = await self._process(item)
                 except Exception as e:  # noqa: BLE001 - a bug here must halt, never loop on
                     self._kill.trip(f"executor internal error: {e!r}")
                     report = ExecutionReport(item.order, ExecStatus.UNKNOWN, f"internal error: {e!r}")
+                finally:
+                    self.current_cid = None
                 self._finish(item, report)
                 self._after_order()
             while not self._q.empty():  # drain anything queued after stop
@@ -174,8 +192,62 @@ class OrderExecutor:
             return self._reject(o, f"risk: {decision.reason}")
         # From here the gate holds a reservation: every exit must call on_fill,
         # on_reject_or_cancel, or (state unknown) trip the kill switch.
+        if self._journal is not None and not await self._jw(self._journal.intent, o, now):
+            return self._release(o, ExecStatus.REJECTED, "order journal write failed; not sent")
         self._sink.emit("order_submit", order=o, flatten=item.flatten)
-        return await self._submit(o)
+        report = await self._submit(o)
+        if self._journal is not None:
+            await self._journal_outcome(report)
+        return report
+
+    async def _journal_outcome(self, r: ExecutionReport) -> None:
+        """UNKNOWN stays open in the journal: the reconciler / next startup resolves it."""
+        assert self._journal is not None
+        cid = r.order.client_order_id
+        if r.status is ExecStatus.UNKNOWN:
+            return
+        if r.fill is not None and not await self._jw(self._journal.fill, r.fill, True):
+            return
+        await self._jw(self._journal.done, cid, r.status.value, r.reason)
+
+    async def _jw(self, fn: Callable[..., None], *args: object) -> bool:
+        """Blocking journal write in a worker thread. Failure trips the kill switch: without a
+        durable record a restart could reuse an id or lose a position."""
+        try:
+            await asyncio.to_thread(fn, *args)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._kill.trip(f"order journal write failed: {e!r}")
+            self._sink.emit("journal_error", error=repr(e))
+            return False
+
+    # ---- late resolution / day rollover (called from the runtime, between orders) ------------
+    async def resolve_late(self, order: Order, fill: Fill | None, reason: str) -> None:
+        """An order left UNKNOWN (or in flight at a crash) now has a final broker answer. Applies
+        it to the risk gate exactly like a normal outcome and closes it in the journal. Never
+        resets the kill switch: a person decides when trading resumes."""
+        cid = order.client_order_id
+        try:
+            if fill is not None:
+                self._gate.on_fill(fill)
+            else:
+                self._gate.on_reject_or_cancel(order)
+        except Exception as e:  # noqa: BLE001
+            self._kill.trip(f"risk gate raised on late resolution of {cid}: {e!r}")
+        self._sink.emit("order_late_resolved", order=order, fill=fill, reason=reason)
+        if self._journal is not None:
+            if fill is not None and not await self._jw(self._journal.fill, fill, True):
+                return
+            await self._jw(self._journal.done, cid,
+                           (ExecStatus.FILLED if fill is not None else ExecStatus.FAILED).value, reason)
+
+    async def roll_day(self, day: str) -> None:
+        """Trading-day rollover: resets the daily loss baseline (never the kill switch)."""
+        now = self._clock()
+        sod = self._gate.reset_day(now, day)
+        self._sink.emit("day_rollover", day=day, sod_unrealized=sod)
+        if self._journal is not None:
+            await self._jw(self._journal.day, day, now, sod)
 
     async def _submit(self, o: Order) -> ExecutionReport:
         cfg = self._cfg

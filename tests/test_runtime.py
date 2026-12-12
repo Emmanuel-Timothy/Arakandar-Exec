@@ -34,6 +34,7 @@ def cfg_dict(tmp: Path, **over: Any) -> dict[str, Any]:
     raw = yaml.safe_load(EXAMPLE.read_text())
     raw["risk"]["kill_switch_file"] = str(tmp / "KILL")
     raw["executor"]["log_path"] = str(tmp / "exec.jsonl")
+    raw["executor"]["journal_path"] = str(tmp / "orders.jsonl")
     raw["executor"]["kill_poll_s"] = 0.01
     raw["monitoring"]["sinks"] = ["log"]
     raw.update(over)
