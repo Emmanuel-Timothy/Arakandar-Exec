@@ -167,3 +167,38 @@ async def test_download_caches_finished_days_only(tmp_path: Path) -> None:
         s3 = await download(app, ["BTCUSD"], "1h", DAY, DAY, client=c, now=lambda: now, overwrite=True)
         assert len(s3.written) == 1
     assert len(load_bars(app, ["BTCUSD"], "1h", DAY, DAY).bars["BTCUSD"]) == 24
+
+
+async def test_download_batches_consecutive_days_and_splits_by_day(tmp_path: Path) -> None:
+    """Daily klines: 30 missing days in one request, not 30; a cached day in the middle splits the
+    run; days before listing are cached empty; every day file holds exactly its own kline."""
+    app = app_config(backtest={"data_dir": str(tmp_path)})
+    first = date(2026, 1, 1)
+    rows = [krow(day_start_ms(first) + i * 86_400_000, h="200", c=str(100 + i)) for i in range(2, 30)]  # listed Jan 3
+    api = FakeApi(rows)
+    now = (day_start_ms(date(2026, 3, 1))) / 1000
+    KlineCache(tmp_path).write_day("binance", "BTCUSDT", "1d", date(2026, 1, 10),
+                                   [parse_kline(rows[7])])
+    async with client(api) as c:
+        s = await download(app, ["BTCUSD"], "1d", first, date(2026, 1, 30), client=c, now=lambda: now)
+    assert s.skipped_cached == 1 and len(s.written) == 29
+    assert len(api.calls) == 2  # Jan 1-9 and Jan 11-30
+    cache = KlineCache(tmp_path)
+    assert cache.read_day("binance", "BTCUSDT", "1d", date(2026, 1, 1)) == []
+    for i in range(2, 30):
+        d = date(2026, 1, 1 + i)
+        [k] = cache.read_day("binance", "BTCUSDT", "1d", d) or [None]
+        assert k is not None and k.open_ms == day_start_ms(d) and k.close == D(100 + i)
+
+
+async def test_download_hourly_chunks_stay_within_one_page(tmp_path: Path) -> None:
+    app = app_config(backtest={"data_dir": str(tmp_path)})
+    start = date(2026, 1, 1)
+    rows = [r for i in range(50) for r in day_rows(date.fromordinal(start.toordinal() + i))]
+    api = FakeApi(rows)
+    end = date.fromordinal(start.toordinal() + 49)
+    async with client(api) as c:
+        s = await download(app, ["BTCUSD"], "1h", start, end, client=c, now=lambda: 4e9)
+    assert len(s.written) == 50
+    assert len(api.calls) == 2  # 41 days (984 klines) + 9 days; never more than a page per call
+    assert len(load_bars(app, ["BTCUSD"], "1h", start, end).bars["BTCUSD"]) == 50 * 24

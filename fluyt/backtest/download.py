@@ -124,18 +124,33 @@ async def download(app: AppConfig, symbols: list[str], interval: str, start: dat
             ins = app.instruments[sym]
             fetcher = oc if ins.venue == "oanda" else kc
             assert fetcher is not None
+            todo: list[date] = []
             for d in days(start, end):
                 tag = f"{ins.venue_symbol} {interval} {d}"
-                lo = day_start_ms(d)
-                if lo + DAY_MS > now() * 1000:
+                if day_start_ms(d) + DAY_MS > now() * 1000:
                     summary.skipped_incomplete_day.append(tag)
-                    continue
-                if not overwrite and cache.has(ins.venue, ins.venue_symbol, interval, d):
+                elif not overwrite and cache.has(ins.venue, ins.venue_symbol, interval, d):
                     summary.skipped_cached += 1
-                    continue
-                rows = await fetcher.fetch(ins.venue_symbol, interval, lo, lo + DAY_MS)
-                cache.write_day(ins.venue, ins.venue_symbol, interval, d, rows)
-                summary.written.append(f"{tag} ({len(rows)} klines)")
+                else:
+                    todo.append(d)
+            # Runs of consecutive days, each fetched in one paginated call of at most ~one page
+            # (1000 daily bars = 1000 days per request instead of one request per day).
+            per_call = max(1, _LIMIT * interval_s(interval) * 1000 // DAY_MS)
+            i = 0
+            while i < len(todo):
+                j = i + 1
+                while j < len(todo) and j - i < per_call and (todo[j] - todo[j - 1]).days == 1:
+                    j += 1
+                lo = day_start_ms(todo[i])
+                rows = await fetcher.fetch(ins.venue_symbol, interval, lo, day_start_ms(todo[j - 1]) + DAY_MS)
+                by_day: dict[int, list[Kline]] = {}
+                for k in rows:
+                    by_day.setdefault((k.open_ms - lo) // DAY_MS, []).append(k)
+                for n, d in enumerate(todo[i:j]):
+                    got = by_day.get(n, [])
+                    cache.write_day(ins.venue, ins.venue_symbol, interval, d, got)
+                    summary.written.append(f"{ins.venue_symbol} {interval} {d} ({len(got)} klines)")
+                i = j
     finally:
         if own:
             await http.aclose()

@@ -308,6 +308,25 @@ taken as Binance buy commission and rounds sells down to `lot_step`. Not meant t
 For a quick end-to-end testnet check set `interval: 1m` and `enabled: true`, then
 `python -m fluyt run --broker binance` (or `--broker sim`).
 
+### Crypto trend ensemble (`fluyt/strategies/trend_ensemble.py`) - research candidate
+
+Long/flat on BTC + ETH, daily bars, MARKET orders (`crypto_trend` in the example config, disabled).
+Each day it averages three classic trend votes over 20/50/100/200 days: momentum (close vs the close
+n days ago), price vs its n-day average, and breakout (long after a close at the n-day high, flat
+after a close at the n/2-day low). The vote (0..1) times a volatility target (0.5 a year for the
+book) sets each coin's share of a fixed `capital`, capped at half each; it trades only when the
+target moves more than 20%, and sizes sells to what the wallet holds after Binance's buy fee.
+
+Backtest 2018-03 .. 2026-12 through the real executor and risk gate (fee 10 bp + slippage 5 bp,
+fixed 10k sizing): Sharpe 1.13, max drawdown 16% of equity (38% of capital at the worst point),
+buy-and-hold 50/50 Sharpe 0.52 with an 81% drawdown. Rules were chosen on 2018-2022; holdout
+2023-2026 Sharpe 0.87 (buy-and-hold 0.61), max drawdown 9% (68%). It earns most of its edge by
+being out of the market in crashes, and lags buy-and-hold in strong bull years (2020-2021, 2023-2024).
+Same rules on BNB, XRP, LTC, ADA (never used to design them): better Sharpe than holding on all four.
+Details and every robustness run: `python research/crypto_trend_report.py` (needs
+`config/fluyt.crypto-backtest.yaml` data); design grid `research/crypto_trend_grid.py`; the FX
+carry study that was rejected: `research/fx_carry_study.py`.
+
 ## Backtesting (`fluyt/backtest`)
 
 Historical bars -> strategy -> `OrderFactory` -> the **real** `OrderExecutor` -> the **real**
@@ -321,7 +340,8 @@ python -m fluyt.backtest run --strategy my.module:MyStrategy --symbols BTCUSD --
 
 - Data: Binance spot klines from the public market-data API (`data-api.binance.vision`, no keys;
   mainnet history, since testnet history is not meaningful), cached as one CSV per
-  venue/symbol/interval/UTC day under `backtest.data_dir`. Unfinished days are never cached;
+  venue/symbol/interval/UTC day under `backtest.data_dir` (consecutive missing days are fetched in
+  one request of up to 1000 klines, then split per day). Unfinished days are never cached;
   missing days fail the run; gaps (outages) are reported. Prices are converted to base currency
   with `backtest.fx_rates` (or a `feeds.fx` fixed rate). The live USDCUSDT reference is not
   replayed.
