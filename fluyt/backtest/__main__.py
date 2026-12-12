@@ -71,6 +71,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cached already: {summary.skipped_cached}; not finished yet (skipped): "
               f"{len(summary.skipped_incomplete_day)}")
         return 0
+    if app.backtest.max_volume_participation is not None and any(
+            app.instruments[s].venue == "oanda" for s in symbols if s in app.instruments):
+        raise SystemExit("OANDA candle volume is a tick count, not traded units: set "
+                         "backtest.max_volume_participation: null for forex backtests")
     data = load_bars(app, symbols, a.interval, a.start, a.end)
     for sym, g in data.gaps.items():
         if g:

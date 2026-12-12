@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -13,16 +14,20 @@ from fluyt.feeds.binance import BinanceFeed
 from fluyt.feeds.book import PriceBook, PriceSink
 from fluyt.feeds.events import EventCallback, FeedEvent, FeedEventKind, safe_emitter
 from fluyt.feeds.fx import FxRates
+from fluyt.feeds.oanda import OandaFeed
+from fluyt.markets import is_open
+from fluyt.oanda import credentials
 
 if TYPE_CHECKING:
     from fluyt.config import AppConfig
 
-SUPPORTED_VENUES = {"binance"}
+SUPPORTED_VENUES = {"binance", "oanda"}
 
 
 class FeedManager:
     def __init__(self, app: AppConfig, gate: PriceSink | None, on_event: EventCallback | None = None,
-                 clock: Callable[[], float] = time.time, connect: Callable[..., Any] | None = None) -> None:
+                 clock: Callable[[], float] = time.time, connect: Callable[..., Any] | None = None,
+                 env: Mapping[str, str] | None = None, oanda_transport: Any = None) -> None:
         self.cfg = app.feeds
         self._clock = clock
         self._emit = safe_emitter(on_event)
@@ -37,8 +42,14 @@ class FeedManager:
             self.feeds["binance"] = BinanceFeed(
                 self.book.venue_symbols("binance"), app.feeds.binance, app.feeds.silent_after_s,
                 self.book.on_quote, app.feeds.reconnect, on_event, clock, **kw)
+        if "oanda" in venues:  # practice unless live; RuntimeError names missing env vars
+            creds = credentials(os.environ if env is None else env, live=app.is_live)
+            self.feeds["oanda"] = OandaFeed(
+                self.book.venue_symbols("oanda"), app.feeds.oanda, app.feeds.silent_after_s, creds,
+                self.book.on_quote, app.feeds.reconnect, on_event, clock, transport=oanda_transport)
         self._tasks: list[asyncio.Task[None]] = []
         self._stale: set[str] = set()
+        self._closed: set[str] = set()
         self._started_at: float | None = None
 
     def start(self) -> None:
@@ -70,10 +81,22 @@ class FeedManager:
         return out
 
     def check_stale(self) -> None:
-        """One watchdog pass: emit symbol_stale / symbol_recovered on transitions."""
+        """One watchdog pass: emit symbol_stale / symbol_recovered on transitions, and
+        market_closed / market_open for instruments with trading hours (no stale while closed)."""
         now = self._clock()
         start = self._started_at if self._started_at is not None else now
         for sym, ins in self.book.instruments.items():
+            if not is_open(ins.hours, now, self.cfg.market_open_grace_s):
+                if sym not in self._closed:
+                    self._closed.add(sym)
+                    self._stale.discard(sym)
+                    self._emit(FeedEvent(now, ins.venue, FeedEventKind.MARKET_CLOSED, sym,
+                                         f"{ins.hours} session closed"))
+                continue
+            if sym in self._closed:
+                self._closed.discard(sym)
+                self._emit(FeedEvent(now, ins.venue, FeedEventKind.MARKET_OPEN, sym,
+                                     f"{ins.hours} session open"))
             q = self.book.latest(sym)
             age = now - (q.ts if q else start)
             if age > self.cfg.stale_after_s:

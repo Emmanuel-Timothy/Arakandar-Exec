@@ -25,5 +25,6 @@ class BacktestConfig(BaseModel):
     annualization_days: int = Field(default=365, gt=0)  # 365 for 24/7 crypto, ~252 for stocks
     data_dir: str = "data/klines"
     binance_data_url: str = "https://data-api.binance.vision"  # public mainnet market data, no keys
+    oanda_data_url: str = "https://api-fxpractice.oanda.com"  # needs OANDA_PRACTICE_API_TOKEN in env
     http_timeout_s: float = Field(default=10.0, gt=0)
     http_retries: int = Field(default=5, ge=0)

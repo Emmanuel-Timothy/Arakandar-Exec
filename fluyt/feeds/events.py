@@ -18,6 +18,8 @@ class FeedEventKind(StrEnum):
     FEED_SILENT = "feed_silent"  # always followed by a forced reconnect; cleared by CONNECTED
     FX_UNAVAILABLE = "fx_unavailable"
     FX_RECOVERED = "fx_recovered"
+    MARKET_CLOSED = "market_closed"  # session closed (Instrument.hours): stale alerts paused
+    MARKET_OPEN = "market_open"
     ERROR = "error"
 
 

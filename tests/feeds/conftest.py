@@ -10,6 +10,7 @@ from fluyt.config import AppConfig, load_config
 from fluyt.feeds.config import FeedsConfig, FxRateConfig
 from fluyt.feeds.events import FeedEvent, FeedEventKind
 from fluyt.instruments import Instrument
+from tests.fixtures.async_tests import pytest_pyfunc_call  # noqa: F401
 
 T0 = 1_800_000_000.0
 EXAMPLE = Path(__file__).resolve().parents[2] / "config" / "fluyt.example.yaml"

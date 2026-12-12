@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from fluyt.markets import is_open
 from fluyt.monitoring.alerts import (
     Alert, AlertManager, AlertSink, Severity, SinkError, TransientSinkError,
 )
@@ -41,6 +42,13 @@ def build_sinks(cfg: MonitoringConfig, env: Mapping[str, str] | None = None) -> 
     return sinks
 
 
+def market_open_fn(app: AppConfig) -> Callable[[str, float], bool]:
+    """symbol, ts -> its trading session is open (fluyt.markets; unknown symbols: always open)."""
+    hours = {s: i.hours for s, i in app.instruments.items()}
+    grace = app.feeds.market_open_grace_s
+    return lambda sym, ts: is_open(hours.get(sym, "24x7"), ts, grace)
+
+
 def build_monitoring(app: AppConfig, gate: RiskGate, prices: PriceSource, *,
                      feed_health: Callable[[], Mapping[str, Any]] | None = None,
                      env: Mapping[str, str] | None = None, sinks: list[AlertSink] | None = None,
@@ -53,7 +61,8 @@ def build_monitoring(app: AppConfig, gate: RiskGate, prices: PriceSource, *,
                           prefix=f"[Fluyt {mode}]", clock=clock)
     mon = Monitor(cfg, alerts, kill_switch=gate.kill_switch, gate=gate, prices=prices,
                   feed_health=feed_health, max_daily_loss=app.risk.max_daily_loss,
-                  flatten_on_daily_loss=app.risk.flatten_on_daily_loss, clock=clock)
+                  flatten_on_daily_loss=app.risk.flatten_on_daily_loss,
+                  market_open=market_open_fn(app), clock=clock)
     sink = AlertingLogSink(app.executor.log_path, mon.on_executor_event,
                            app.executor.log_queue_maxsize)
     return mon, sink

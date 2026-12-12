@@ -250,3 +250,32 @@ def test_tap_forwards_and_never_raises(tmp_path: Path):
         assert seen == ["kill_switch"] and sink.tap_errors == 1
         assert json.loads((tmp_path / "x.jsonl").read_text())["event"] == "kill_switch"
     asyncio.run(body())
+
+
+def test_market_closed_pauses_held_position_price_alert():
+    async def t(h: H):
+        is_open = {"v": True}
+        h.mon._market_open = lambda sym, ts: is_open["v"]
+        h.gate.positions["EURUSD"] = Position("EURUSD", AssetClass.FX, Decimal("1000"), Decimal(1))
+        h.prices.q["EURUSD"] = Quote(Decimal(1), h.clock() - 120)
+        assert await h.step() == ["Stale price on HELD position EURUSD"]
+        is_open["v"] = False  # weekend: resolved, one info note about gap risk
+        titles = await h.step()
+        assert titles[-2:] == ["RESOLVED: Stale price on HELD position EURUSD",
+                               "Holding EURUSD while its market is closed"]
+        h.clock.t += 3600
+        assert len(await h.step()) == 3  # no repeats while closed
+        is_open["v"] = True
+        assert (await h.step())[-1] == "Stale price on HELD position EURUSD"
+    run(t)
+
+
+def test_market_closed_event_clears_stale_alert():
+    async def t(h: H):
+        T = h.clock()
+        h.mon.on_feed_event(FeedEvent(T, "oanda", "symbol_stale", "EURUSD", "20s"))
+        h.mon.on_feed_event(FeedEvent(T, "oanda", "market_closed", "EURUSD", "fx session closed"))
+        await h.step()
+        assert h.sink.titles() == ["Stale data: EURUSD on oanda", "RESOLVED: Stale data: EURUSD on oanda",
+                                   "Market closed: EURUSD"]
+    run(t)
