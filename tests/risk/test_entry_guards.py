@@ -291,3 +291,36 @@ def test_flatten_exempt_from_strategy_limit_but_not_global():
     assert all(g.check(o, D(100), NOW) for o in orders)
     d = g.check(mk("EURUSD", t=NOW), D(1), NOW)
     assert not d and d.code == Code.RATE_LIMIT
+
+
+# ---------- fee dust (Binance takes the buy fee in the coin) ----------
+
+def test_exit_leaving_fee_dust_closes_round_trip_for_cooldown_and_streak():
+    """MACrossover with buy_fee_in_base sells qty - fee, leaving dust in the gate's position. The
+    round trip must still count as closed, or cooldown and loss-streak pause never fire."""
+    g = gate(cooldown_after_exit_s=60, max_consecutive_losses=2, loss_streak_pause_s=600)
+    trade(g, "BTC", Side.BUY, "0.001", "84000", NOW)
+    trade(g, "BTC", Side.SELL, "0.00099", "83900", NOW + 1)  # 0.00001 BTC (~0.84 USD) left
+    assert g.positions["BTC"].qty == D("0.00001")
+    assert g.cooldown_left("BTC", NOW + 2) == pytest.approx(59)
+    assert g.loss_streak == 1
+    trade(g, "BTC", Side.BUY, "0.001", "84000", NOW + 70)  # from dust: a new entry
+    trade(g, "BTC", Side.SELL, "0.001", "83900", NOW + 71)  # second loss -> pause
+    d = g.check(mk("BTC", Side.BUY, "0.001", NOW + 80), D(84000), NOW + 80)
+    assert not d and d.code == Code.LOSS_STREAK
+
+
+def test_flat_dust_notional_zero_keeps_exact_flat_rule():
+    g = gate(cooldown_after_exit_s=60, flat_dust_notional=0)
+    trade(g, "BTC", Side.BUY, "0.001", "84000", NOW)
+    trade(g, "BTC", Side.SELL, "0.00099", "83900", NOW + 1)
+    assert g.cooldown_left("BTC", NOW + 2) == 0  # dust still counts as open
+    trade(g, "BTC", Side.SELL, "0.00001", "83900", NOW + 3)
+    assert g.cooldown_left("BTC", NOW + 4) == pytest.approx(59)
+
+
+def test_partial_exit_above_dust_is_still_open():
+    g = gate(cooldown_after_exit_s=60)
+    trade(g, "BTC", Side.BUY, "0.001", "84000", NOW)
+    trade(g, "BTC", Side.SELL, "0.0009", "84000", NOW + 1)  # 0.0001 BTC = 8.4 USD > 5 left
+    assert g.cooldown_left("BTC", NOW + 2) == 0

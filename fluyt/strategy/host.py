@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing as mp
 from collections.abc import Callable
+import signal
 from concurrent.futures import ProcessPoolExecutor
 from typing import Literal
 
@@ -19,6 +20,9 @@ _worker_strategy: Strategy | None = None
 
 def _w_init(factory: StrategyFactory) -> None:
     global _worker_strategy
+    # Ctrl-C reaches the whole process group: the main process shuts the worker down cleanly, so the
+    # worker itself ignores SIGINT (otherwise it dies mid-call with a KeyboardInterrupt traceback).
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     _worker_strategy = factory()
 
 

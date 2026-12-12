@@ -95,6 +95,8 @@ never trigger flatten-on-halt.
 - **Losing-streak pause** (`max_consecutive_losses` default 3, `loss_streak_pause_s` default
   3600): a round trip (flat to flat, partial exits included, fees counted) that loses money adds one
   to the streak, anything else resets it. At the limit every new entry pauses. Alert while paused.
+  For both, a position worth at most `flat_dust_notional` (default 5) counts as flat, so an exit
+  that leaves fee dust (Binance takes the buy fee in BTC) still closes the round trip.
 - **Single-order cap**: `max_order_notional` (all symbols), tightened by
   `max_order_notional_per_class` and a symbol's own `max_order_notional`; the smallest wins.
 - **Rate limits**: `max_orders_per_minute` (everything) and `max_orders_per_minute_per_strategy`
@@ -103,6 +105,25 @@ never trigger flatten-on-halt.
 Cooldowns and the streak are computed from fill timestamps, so restarts rebuild them from the
 journal; recent order times come back from its intent records, so a crash-and-restart loop cannot
 reset the rate limits.
+
+### Replayed prices (no network): `--replay`
+
+`run --broker sim --replay FILE.csv` replaces every venue feed with a CSV of quotes, so the whole bot
+(strategies, executor queue, risk gate, sim broker, journal, alerts, kill switch, restarts) runs end
+to end with no venue connection, e.g. in the cloud or while the FX market is closed. Paper + sim
+broker only; anything else refuses to start. Quotes go through the normal PriceBook checks and are
+stamped with the local clock, so tick-age limits behave as live. Strategy network warm-up is skipped.
+
+```bash
+python -m fluyt.backtest download --symbols BTCUSD --interval 1m --start 2025-03-01 --end 2025-03-02
+python -m fluyt.replay from-cache --symbols BTCUSD --interval 1m --start 2025-03-01 --end 2025-03-02 --out replay/btc.csv
+python -m fluyt run --replay replay/btc.csv --replay-step 0.5      # one CSV time step every 0.5s
+```
+
+CSV: `t,symbol,bid,ask` (venue quote currency; rows with the same `t` are one step; `symbol` is an
+instrument or `venue:VENUE_SYMBOL`). `--replay-end hold` (default) keeps re-publishing the last
+prices, `loop` starts again, `stop` stops publishing (prices go stale and orders are rejected). For
+a quick strategy check use `interval: 1s` and short lookbacks; also settable as `feeds.replay`.
 
 ## Forex and metals on OANDA (`fluyt/brokers/oanda`, `fluyt/feeds/oanda.py`)
 

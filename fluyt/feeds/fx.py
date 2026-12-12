@@ -49,6 +49,10 @@ class FxRates:
             return None, f"{ccy} rate {rate:.6f} deviates {dev:.2f}% from {c.expected_rate}"
         return rate, ""
 
+    def has_reference(self, ccy: str) -> bool:
+        """A live reference price for ccy has arrived at least once."""
+        return ccy in self._live
+
     def rate(self, ccy: str, now: float | None = None) -> Decimal | None:
         return self.check(ccy, now)[0]
 

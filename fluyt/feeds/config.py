@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -68,6 +70,19 @@ class OandaFeedConfig(_Strict):
     max_line_bytes: int = Field(default=1 << 16, gt=0)
 
 
+class ReplayConfig(_Strict):
+    """Replay feed (fluyt.feeds.replay): quotes from a CSV instead of the venue feeds, for
+    end-to-end runs without network. Paper + --broker sim only (refused otherwise). Each time
+    step of the file is published `step_s` apart, stamped with the local clock, through the
+    normal PriceBook path (spread/jump/FX checks). on_end: loop (start again), hold (re-publish
+    the last prices every step), stop (publish nothing more: prices go stale, orders rejected)."""
+
+    path: Path
+    step_s: float = Field(default=1.0, gt=0)
+    on_end: Literal["loop", "hold", "stop"] = "hold"
+    start_step: int = Field(default=0, ge=0)  # skip this many time steps of the file
+
+
 class FeedsConfig(_Strict):
     stale_after_s: float = Field(default=5.0, gt=0)  # symbol_stale when no valid tick this long
     silent_after_s: float = Field(default=15.0, gt=0)  # no message at all -> reconnect
@@ -83,3 +98,4 @@ class FeedsConfig(_Strict):
     # Stale alerts for a symbol whose market (Instrument.hours) is closed are suppressed; this long
     # after a reopen it still counts as closed, so the first prices have time to arrive.
     market_open_grace_s: float = Field(default=600.0, ge=0)
+    replay: ReplayConfig | None = None  # set: replay a CSV instead of connecting to any venue

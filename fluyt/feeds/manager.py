@@ -15,6 +15,7 @@ from fluyt.feeds.book import PriceBook, PriceSink
 from fluyt.feeds.events import EventCallback, FeedEvent, FeedEventKind, safe_emitter
 from fluyt.feeds.fx import FxRates
 from fluyt.feeds.oanda import OandaFeed
+from fluyt.feeds.replay import ReplayFeed, load_replay
 from fluyt.markets import is_open
 from fluyt.oanda import credentials
 
@@ -37,6 +38,15 @@ class FeedManager:
         if bad := venues - SUPPORTED_VENUES:
             raise ValueError(f"no feed implemented for venues: {sorted(bad)}")
         self.feeds: dict[str, Feed] = {}
+        if app.feeds.replay is not None:  # no network: every venue's quotes come from the file
+            rp = app.feeds.replay
+            steps = load_replay(rp.path, app.instruments)
+            if extra := set(steps) - venues:
+                raise ValueError(f"replay file has venues with no instruments: {sorted(extra)}")
+            for v in sorted(venues):
+                self.feeds[v] = ReplayFeed(v, steps.get(v, []), rp, self.book.on_quote,
+                                           app.feeds.reconnect, on_event, clock)
+            venues = set()
         if "binance" in venues:
             kw = {"connect": connect} if connect is not None else {}
             self.feeds["binance"] = BinanceFeed(

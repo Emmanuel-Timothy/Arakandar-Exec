@@ -123,8 +123,9 @@ def test_rebalance_buffer_and_flip() -> None:
     assert s3.on_bar(last, PortfolioView(last.end_ts, {"EURUSD": tgt * D("0.85")})) == []
     s3._last_end.clear()
     s3._closes["EURUSD"].pop()
-    [o2] = s3.on_bar(last, PortfolioView(last.end_ts, {"EURUSD": -tgt}))
-    assert (o2.side, o2.qty) == (Side.BUY, 2 * tgt)
+    close, opn = s3.on_bar(last, PortfolioView(last.end_ts, {"EURUSD": -tgt}))
+    # flip = close (reducing: never blocked by entry guards / order cap) then open
+    assert (close.side, close.qty) == (Side.BUY, tgt) and (opn.side, opn.qty) == (Side.BUY, tgt)
 
 
 def test_ignores_other_symbols_and_warm_up_primes() -> None:

@@ -177,8 +177,8 @@ class Monitor:
             f = d.get("fill")
             what = f"filled {f.qty} @ {f.price}" if f is not None else "not filled"
             n(Alert(f"late_resolved:{cid}", W, f"Unresolved order now known: {what}",
-                    f"{d.get('reason', '')}. Risk gate updated. Kill switch stays tripped until "
-                    "you reset it.", data={"order": cid, "symbol": o.symbol if o else "?"}))
+                    f"{d.get('reason', '')}. Risk gate updated. If the kill switch tripped over this "
+                    "order, it stays tripped until you reset it.", data={"order": cid, "symbol": o.symbol if o else "?"}))
         elif event == "reconcile_failed":
             n(Alert(f"reconcile_failed:{cid}", W, "Still cannot confirm an order with the broker",
                     str(d.get("error", "")), data={"order": cid}), cooldown_s=600)

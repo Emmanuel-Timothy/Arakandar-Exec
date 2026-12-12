@@ -30,6 +30,7 @@ risk:
   cooldown_after_exit_s: 300      # no re-entry in a pair for 5 min after closing it
   max_consecutive_losses: 3
   loss_streak_pause_s: 14400      # 4h pause after 3 losing trades in a row
+  flat_dust_notional: 5           # a position worth <= 5 USD counts as closed for those two
   symbols:
     EURUSD: {asset_class: fx}
     GBPUSD: {asset_class: fx}

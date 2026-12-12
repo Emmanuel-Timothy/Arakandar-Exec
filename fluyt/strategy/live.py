@@ -130,6 +130,9 @@ class StrategySet:
         never wrongly). Alerted so it is visible."""
         if s.cfg.warmup_bars == 0:
             return
+        if self.app.feeds.replay is not None:  # history from the network would not match the file
+            log.warning("strategy %s: replayed prices, skipping network warm-up", s.name)
+            return
         try:
             kc = self._kc or self._client(s.cfg)
             bars = await fetch_warmup(self.app, s.cfg, s.host.symbols, self._fx, self._clock(), kc)

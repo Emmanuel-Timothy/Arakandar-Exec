@@ -28,6 +28,7 @@ risk:
   cooldown_after_exit_s: 60    # after a symbol's position closes, no re-entry there for this long
   max_consecutive_losses: 3    # this many losing round trips in a row (fees in) pause entries...
   loss_streak_pause_s: 3600    # ...for this long. 0 disables either guard.
+  flat_dust_notional: 5        # a position worth <= this counts as closed for those two (fee dust)
   persist_kill_switch: true  # an automatic trip also creates kill_switch_file: restarts stay halted
   day_rollover_utc: "00:00"  # daily loss limit resets at this UTC time
   symbols:

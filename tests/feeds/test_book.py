@@ -21,8 +21,18 @@ def ref(book, mid="1", ts=T0):
     book.on_quote("binance", "USDCUSDT", D(mid), D(mid), ts)
 
 
+def test_no_fx_reference_at_startup_is_silent_for_a_grace_then_alerts():
+    book, gate, ev, clock = mk()  # silent_after_s default 15
+    book.on_quote("binance", "BTCUSDT", D(100), D(102), clock.t)
+    assert book.latest("BTCUSD") is None and ev.kinds(K.FX_UNAVAILABLE) == []  # fails closed, quietly
+    clock.t += 16
+    book.on_quote("binance", "BTCUSDT", D(100), D(102), clock.t)
+    assert book.latest("BTCUSD") is None and len(ev.kinds(K.FX_UNAVAILABLE)) == 1
+
+
 def test_no_fx_rate_means_no_price_and_one_event():
-    book, gate, ev, _ = mk()
+    book, gate, ev, clock = mk()
+    clock.t += 16  # past the startup grace
     book.on_quote("binance", "BTCUSDT", D(100), D(102), T0)
     book.on_quote("binance", "BTCUSDT", D(100), D(102), T0)
     assert gate.prices == [] and book.latest("BTCUSD") is None

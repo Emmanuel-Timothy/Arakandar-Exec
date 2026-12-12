@@ -133,7 +133,7 @@ def test_events_and_health_drive_monitoring():
     mon, _ = build_monitoring(app, gate, m.book, feed_health=m.health, sinks=[], clock=clock)
     holder.append(mon)
     m._started_at = T0
-    clock.t = T0 + 6
+    clock.t = T0 + 16  # past the book's startup grace for a missing FX reference
     m.check_stale()
     m.book.on_quote("binance", "BTCUSDT", D(100), D(100), clock.t)  # no USDT rate yet
     mon.drain()
