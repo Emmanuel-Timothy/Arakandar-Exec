@@ -14,21 +14,25 @@ from fluyt.feeds.binance import BinanceFeed
 from fluyt.feeds.book import PriceBook, PriceSink
 from fluyt.feeds.events import EventCallback, FeedEvent, FeedEventKind, safe_emitter
 from fluyt.feeds.fx import FxRates
+from fluyt.feeds.mt5 import Mt5Feed
 from fluyt.feeds.oanda import OandaFeed
 from fluyt.feeds.replay import ReplayFeed, load_replay
 from fluyt.markets import is_open
+from fluyt.mt5 import Mt5Session
+from fluyt.mt5 import credentials as mt5_credentials
 from fluyt.oanda import credentials
 
 if TYPE_CHECKING:
     from fluyt.config import AppConfig
 
-SUPPORTED_VENUES = {"binance", "oanda"}
+SUPPORTED_VENUES = {"binance", "oanda", "mt5"}
 
 
 class FeedManager:
     def __init__(self, app: AppConfig, gate: PriceSink | None, on_event: EventCallback | None = None,
                  clock: Callable[[], float] = time.time, connect: Callable[..., Any] | None = None,
-                 env: Mapping[str, str] | None = None, oanda_transport: Any = None) -> None:
+                 env: Mapping[str, str] | None = None, oanda_transport: Any = None,
+                 mt5_module: Any = None) -> None:
         self.cfg = app.feeds
         self._clock = clock
         self._emit = safe_emitter(on_event)
@@ -38,6 +42,8 @@ class FeedManager:
         if bad := venues - SUPPORTED_VENUES:
             raise ValueError(f"no feed implemented for venues: {sorted(bad)}")
         self.feeds: dict[str, Feed] = {}
+        # One MT5 terminal connection per process, shared with the MT5 broker adapter.
+        self.mt5_session: Mt5Session | None = None
         if app.feeds.replay is not None:  # no network: every venue's quotes come from the file
             rp = app.feeds.replay
             steps = load_replay(rp.path, app.instruments)
@@ -57,6 +63,12 @@ class FeedManager:
             self.feeds["oanda"] = OandaFeed(
                 self.book.venue_symbols("oanda"), app.feeds.oanda, app.feeds.silent_after_s, creds,
                 self.book.on_quote, app.feeds.reconnect, on_event, clock, transport=oanda_transport)
+        if "mt5" in venues:  # demo unless live; the session refuses a mismatched account
+            self.mt5_session = Mt5Session(
+                mt5_credentials(os.environ if env is None else env, live=app.is_live), module=mt5_module,
+                connect_timeout_ms=app.mt5.connect_timeout_ms if app.mt5 else 10_000)
+            self.feeds["mt5"] = Mt5Feed(self.book.venue_symbols("mt5"), app.feeds.mt5, self.mt5_session,
+                                        self.book.on_quote, app.feeds.reconnect, on_event, clock)
         self._tasks: list[asyncio.Task[None]] = []
         self._stale: set[str] = set()
         self._closed: set[str] = set()
@@ -78,6 +90,8 @@ class FeedManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         self._tasks = []
+        if self.mt5_session is not None:  # owner of the shared terminal session (also the broker's)
+            await self.mt5_session.close()
 
     def health(self) -> dict[str, FeedHealth]:
         out: dict[str, FeedHealth] = {}

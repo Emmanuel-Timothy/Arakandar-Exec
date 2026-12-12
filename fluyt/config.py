@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fluyt.backtest.config import BacktestConfig
 from fluyt.brokers.binance.config import BinanceConfig
+from fluyt.brokers.mt5.config import Mt5Config
 from fluyt.brokers.oanda.config import OandaConfig
 from fluyt.execution.config import ExecutorConfig
 from fluyt.feeds.config import FeedsConfig
@@ -132,6 +133,7 @@ class AppConfig(_Strict):
     feeds: FeedsConfig = FeedsConfig()
     binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
     oanda: OandaConfig | None = None  # broker adapter; feed settings live under feeds.oanda
+    mt5: Mt5Config | None = None  # broker adapter; feed settings live under feeds.mt5
     monitoring: MonitoringConfig = MonitoringConfig()
     backtest: BacktestConfig = BacktestConfig()  # simulation only; never read by live code
     strategies: dict[str, StrategyConfig] = {}  # name -> strategy; live only when enabled
@@ -144,6 +146,8 @@ class AppConfig(_Strict):
             raise ValueError("binance.http_timeout_s must be < executor.broker_timeout_s")
         if self.oanda and self.oanda.http_timeout_s >= self.executor.broker_timeout_s:
             raise ValueError("oanda.http_timeout_s must be < executor.broker_timeout_s")
+        if self.mt5 and self.mt5.call_timeout_s + self.mt5.reconcile_max_wait_s >= self.executor.broker_timeout_s:
+            raise ValueError("mt5.call_timeout_s + mt5.reconcile_max_wait_s must be < executor.broker_timeout_s")
         return self
 
     @model_validator(mode="after")

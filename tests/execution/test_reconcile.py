@@ -211,3 +211,51 @@ def test_rounding_dust_is_not_a_mismatch(tmp_path):
     assert run(e.rec.check_positions()) is True
     e.gate.positions["BTC"].qty = D("0.001")  # 50 worth missing: real
     assert run(e.rec.check_positions()) is False
+
+
+# ---- two-sided net positions (margin / CFD brokers, e.g. MT5) ---------------------------------
+class NetBroker(ScriptBroker):
+    def __init__(self, positions: dict[str, str], symbols: set[str] | None = None) -> None:
+        super().__init__()
+        self.held = {k: D(v) for k, v in positions.items()}
+        self.symbols = symbols if symbols is not None else set(self.held)
+
+    def position_symbols(self) -> set[str]:
+        return set(self.symbols)
+
+    async def get_positions(self) -> dict[str, D]:
+        return dict(self.held)
+
+
+def test_net_positions_short_matches(tmp_path):
+    e = Env(tmp_path, broker=NetBroker({"EURUSD": "-10000", "XAU": "2"}))
+    _hold(e, "EURUSD", "-10000")
+    _hold(e, "XAU", "2")
+    assert run(e.rec.check_positions()) is True and not e.kill.is_tripped
+
+
+def test_net_positions_short_mismatch_trips(tmp_path):
+    e = Env(tmp_path, broker=NetBroker({"EURUSD": "-5000"}))
+    _hold(e, "EURUSD", "-10000")
+    assert run(e.rec.check_positions()) is False
+    assert e.kill.is_tripped and "broker positions" in e.kill.reason
+
+
+def test_net_positions_broker_has_more_trips(tmp_path):
+    """Unlike spot balances, extra exposure at a margin broker is a real, unmanaged position."""
+    e = Env(tmp_path, broker=NetBroker({"EURUSD": "3000"}))
+    assert run(e.rec.check_positions()) is False and e.kill.is_tripped
+
+
+def test_net_positions_ignore_other_brokers_symbols_and_dust(tmp_path):
+    e = Env(tmp_path, broker=NetBroker({"EURUSD": "1000.01"}, symbols={"EURUSD"}))
+    _hold(e, "BTC", "0.1")  # not this broker's
+    _hold(e, "EURUSD", "1000")  # 0.01 off at mark 100 = 1 <= dust 2
+    assert run(e.rec.check_positions()) is True and not e.kill.is_tripped
+
+
+def test_net_positions_skipped_while_order_runs(tmp_path):
+    e = Env(tmp_path, broker=NetBroker({"EURUSD": "0"}))
+    _hold(e, "EURUSD", "1000")
+    e.ex.current_cid = "busy"
+    assert run(e.rec.check_positions()) is None and not e.kill.is_tripped

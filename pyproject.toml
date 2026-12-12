@@ -8,6 +8,7 @@ dependencies = ["pydantic>=2.6", "PyYAML>=6.0", "websockets>=14", "httpx>=0.27,<
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+mt5 = ["MetaTrader5>=5.0.45; sys_platform == \"win32\""]  # MetaTrader 5 terminal API (Windows only)
 
 [build-system]
 requires = ["setuptools>=68"]
