@@ -28,7 +28,7 @@ from tests.feeds.conftest import (
 def test_builds_one_binance_feed_with_fx_reference():
     m = FeedManager(app_config(), Gate(), connect=FakeConnect([]))
     assert list(m.feeds) == ["binance"]
-    assert m.feeds["binance"].symbols == ["BTCUSDT", "USDCUSDT"]
+    assert m.feeds["binance"].symbols == ["BTCUSDT", "ETHUSDT", "USDCUSDT"]
 
 
 def test_unsupported_venue_rejected():
@@ -48,22 +48,23 @@ def test_watchdog_stale_and_recovered_transitions():
     m.check_stale()
     m.check_stale()
     stale = ev.kinds(K.SYMBOL_STALE)
-    assert len(stale) == 1 and stale[0].symbol == "BTCUSD" and stale[0].feed == "binance"
-    assert "since start" in stale[0].detail and m.stale_symbols == {"BTCUSD"}
+    assert sorted(e.symbol for e in stale) == ["BTCUSD", "ETHUSD"] and stale[0].feed == "binance"
+    assert "since start" in stale[0].detail and m.stale_symbols == {"BTCUSD", "ETHUSD"}
     m.book.on_quote("binance", "USDCUSDT", D(1), D(1), clock.t)
     m.book.on_quote("binance", "BTCUSDT", D(100), D(100), clock.t)
+    m.book.on_quote("binance", "ETHUSDT", D(10), D(10), clock.t)
     m.check_stale()
-    assert len(ev.kinds(K.SYMBOL_RECOVERED)) == 1 and m.stale_symbols == set()
+    assert len(ev.kinds(K.SYMBOL_RECOVERED)) == 2 and m.stale_symbols == set()
 
 
 def test_health_shape():
     clock = Clock()
     m = FeedManager(app_config(), Gate(), None, clock, connect=FakeConnect([]))
     h = m.health()["binance"]
-    assert h.connected is False and h.last_msg_ts is None and h.symbols == {"BTCUSD": None}
+    assert h.connected is False and h.last_msg_ts is None and h.symbols == {"BTCUSD": None, "ETHUSD": None}
     m.book.on_quote("binance", "USDCUSDT", D(1), D(1), T0)
     m.book.on_quote("binance", "BTCUSDT", D(100), D(100), T0)
-    assert m.health()["binance"].symbols == {"BTCUSD": T0}
+    assert m.health()["binance"].symbols == {"BTCUSD": T0, "ETHUSD": None}
 
 
 def test_end_to_end_feed_to_real_gate_and_executor(tmp_path):

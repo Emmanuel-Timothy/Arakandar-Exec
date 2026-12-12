@@ -103,6 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
     ro = sub.add_parser("reduce-only", help="exits only: creates risk.reduce_only_file (--off removes it)")
     ro.add_argument("reason", nargs="*", help="written into the file")
     ro.add_argument("--off", action="store_true", help="lift reduce-only (deletes the file)")
+    n = sub.add_parser("news", help="refresh the news calendar once and list upcoming blackouts")
+    n.add_argument("--days", type=float, default=7.0, help="how far ahead to list (default 7)")
+    n.add_argument("--offline", action="store_true", help="cache and news.files only, no fetch")
     return p
 
 
@@ -262,6 +265,30 @@ async def _test_order(rt: Runtime, spec: ManualOrderSpec, args: argparse.Namespa
     return EXIT_OK if all(r.status is ExecStatus.FILLED for r in reports) else EXIT_TEST_FAILED
 
 
+def cmd_news(app: AppConfig, days: float, offline: bool) -> int:
+    """Works with news.enabled false too, so the calendar can be checked before turning it on."""
+    from datetime import datetime, timezone
+    from fluyt.news import NewsFeed, build_calendar
+    syms = {s: v.asset_class for s, v in app.risk.symbols.items()}
+    cal = build_calendar(app.news, app.instruments, syms)
+    feed = NewsFeed(app.news, cal)
+    feed.load_startup()
+    if not offline and app.news.sources and not asyncio.run(feed.refresh()):
+        print(f"refresh FAILED: {cal.last_error} (showing cached events)", file=sys.stderr)
+    now = time.time()
+    print(f"news blackouts {'ON' if app.news.enabled else 'OFF (news.enabled: false)'}; "
+          f"min impact {app.news.min_impact}; {len(cal.events)} event(s) loaded")
+    if st := cal.stale_reason(now):
+        print(f"WARNING: {st}")
+    for e in cal.upcoming(now - 3600, days * 86400):
+        b, a = cal.window(e)
+        hit = cal.symbols_for(e)
+        t = datetime.fromtimestamp(e.ts, timezone.utc).astimezone().strftime("%a %d %b %H:%M %Z")
+        print(f"{t}  {e.currency:<6} {e.title:<40} -{b / 60:.0f}m/+{a / 60:.0f}m  "
+              f"{', '.join(hit) if hit else '(no configured symbol)'}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.log_level)
@@ -275,6 +302,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_kill(app, " ".join(args.reason))
         if args.cmd == "reduce-only":
             return cmd_reduce_only(app, " ".join(args.reason), args.off)
+        if args.cmd == "news":
+            return cmd_news(app, args.days, args.offline)
         app = with_replay(app, args)
         if args.cmd == "check":
             return cmd_check(app, args.broker, args.confirm_live, os.environ)

@@ -27,6 +27,11 @@ Entry guards (never block a reducing order, never make the gate `halted`):
   exit cooldown     no new entry in a symbol for cooldown_after_exit_s after its position closed
   loss-streak pause no new entry anywhere for loss_streak_pause_s after max_consecutive_losses
                     losing round trips in a row (fees included)
+  news blackout     no new entry in a symbol while a scheduled high-impact event touching one of
+                    its currencies is near (`blackout`, fluyt.news.EventCalendar; config news:).
+                    The calendar is in memory; refreshing it is a separate async task, so check()
+                    never waits on the network. A blackout lookup that raises blocks the entry
+                    (fail closed) but never a reducing order.
 Cooldown and streak are driven by fill timestamps, so journal replay rebuilds them exactly and
 export_state carries them across compaction. Order times (rate limits) come back the same way
 from the journal's intent records (note_order).
@@ -37,6 +42,7 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Protocol
 
 from fluyt.config import RiskConfig
 from fluyt.models import (
@@ -51,6 +57,11 @@ from fluyt.models import (
 from fluyt.risk.kill_switch import KillSwitch
 
 ZERO = Decimal(0)
+
+
+class Blackout(Protocol):
+    def reason(self, symbol: str, asset_class: AssetClass, now: float) -> str | None: ...
+
 FLATTEN_STRATEGY = "risk_flatten"
 
 
@@ -67,6 +78,7 @@ class Code:
     REDUCE_ONLY = "reduce_only"
     COOLDOWN = "cooldown"
     LOSS_STREAK = "loss_streak_pause"
+    NEWS_BLACKOUT = "news_blackout"
     PRICE_DEVIATION = "price_deviation"
     ORDER_SIZE = "max_order_notional"
     ASSET_LIMIT = "max_position_asset"
@@ -94,8 +106,9 @@ class _Pending:
 
 class RiskGate:
     def __init__(self, config: RiskConfig, kill_switch: KillSwitch | None = None,
-                 quote_pnl_symbols: Iterable[str] = ()) -> None:
+                 quote_pnl_symbols: Iterable[str] = (), blackout: Blackout | None = None) -> None:
         self.cfg = config
+        self.blackout = blackout  # news calendar; None = no news awareness
         self.quote_pnl_symbols = frozenset(quote_pnl_symbols)
         self._qavg: dict[str, Decimal] = {}  # quote-ccy average entry, quote_pnl_symbols only
         self._qmarks: dict[str, tuple[Decimal, Decimal, float]] = {}  # quote mark, quote->base rate, ts
@@ -152,6 +165,15 @@ class RiskGate:
         if now < self._paused_until:
             return f"{self._pause_note}; new entries paused for {self._paused_until - now:.0f}s more"
         return None
+
+    def news_reason(self, symbol: str, asset_class: AssetClass, now: float) -> str | None:
+        """News blackout for a new entry in symbol at now, or None. Fails closed."""
+        if self.blackout is None:
+            return None
+        try:
+            return self.blackout.reason(symbol, asset_class, now)
+        except Exception as e:  # noqa: BLE001 - unknown calendar state: no new entries
+            return f"news calendar error: {type(e).__name__}: {e}"
 
     def cooldown_left(self, symbol: str, now: float) -> float:
         return max(0.0, self._cooldown_until.get(symbol, 0.0) - now)
@@ -459,7 +481,7 @@ class RiskGate:
         if self._daily_halt is not None and not reducing:
             return _reject(Code.DAILY_LOSS, self._daily_halt)
 
-        # Entry guards: reduce-only, loss-streak pause, per-symbol exit cooldown.
+        # Entry guards: reduce-only, loss-streak pause, per-symbol exit cooldown, news blackout.
         if not reducing:
             ro = self.reduce_only_reason
             if ro is not None:
@@ -470,6 +492,9 @@ class RiskGate:
             left = self.cooldown_left(o.symbol, now)
             if left > 0:
                 return _reject(Code.COOLDOWN, f"{o.symbol} exit cooldown: {left:.0f}s left")
+            nb = self.news_reason(o.symbol, o.asset_class, now)
+            if nb is not None:
+                return _reject(Code.NEWS_BLACKOUT, nb)
 
         # Duplicates / conflicts.
         if o.client_order_id in self._approved_ids:

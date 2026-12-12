@@ -154,3 +154,15 @@ def test_cli_run_writes_report(tmp_path: Path) -> None:
     assert m["fills"] == 1 and m["days"] == 2 and m["halted"] is None
     assert len((out / "equity.csv").read_text().splitlines()) == 49
     assert len((out / "fills.csv").read_text().splitlines()) == 2
+
+
+async def test_news_files_blackout_entries_in_backtest(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    p = tmp_path / "ev.csv"
+    when = datetime.fromtimestamp(T0 + 3600, timezone.utc).isoformat()
+    p.write_text(f"time_utc,currency,impact,title\n{when},USD,high,US CPI\n")
+    app = app_config(news={"enabled": True, "sources": [], "files": [str(p)], "cache_file": None})
+    data = {"BTCUSD": bars("BTCUSD", ["100"] * 5)}
+    res = await run_backtest(app, scripted({0: (Side.BUY, "1"), 3: (Side.BUY, "1")}), data)
+    assert [r.status for r in res.reports] == [ExecStatus.REJECTED, ExecStatus.FILLED]
+    assert res.metrics.rejects_by_reason == {"risk:news_blackout": 1}
