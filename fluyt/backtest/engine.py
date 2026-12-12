@@ -28,6 +28,7 @@ from fluyt.backtest.metrics import Metrics, compute
 from fluyt.execution.executor import ExecStatus, ExecutionReport, OrderExecutor
 from fluyt.execution.protocols import Quote
 from fluyt.models import Fill, Order, RiskDecision
+from fluyt.news.calendar import EventCalendar, build_calendar, load_csv
 from fluyt.risk.gate import RiskGate
 from fluyt.risk.kill_switch import KillSwitch
 from fluyt.strategy.base import Bar, PortfolioView
@@ -120,13 +121,26 @@ def _reason_key(r: ExecutionReport, codes: Mapping[str, str]) -> str:
     return parts[0]
 
 
+def backtest_calendar(app: AppConfig) -> EventCalendar | None:
+    """news.files only (no network in a backtest); staleness is not checked."""
+    if not app.news.enabled or not app.news.files:
+        return None
+    cal = build_calendar(app.news, app.instruments,
+                         {s: v.asset_class for s, v in app.risk.symbols.items()}, check_stale=False)
+    events = []
+    for p in app.news.files:
+        events += load_csv(p)
+    cal.set_events(events)
+    return cal
+
+
 async def run_backtest(app: AppConfig, strategy: StrategyFactory, bars: Mapping[str, list[Bar]], *,
                        run_id: str = "bt") -> BacktestResult:
     cfg: BacktestConfig = app.backtest
     clock = SimClock()
     prices = SimPrices()
     kill = KillSwitch(None)  # never the live sentinel file
-    gate = RiskGate(app.risk, kill)
+    gate = RiskGate(app.risk, kill, blackout=backtest_calendar(app))
     rgate = RecordingGate(gate)
     broker = SimBroker(bars, cfg, clock)
     sink = NullSink()

@@ -25,7 +25,7 @@ def test_example_loads_with_instruments_and_fx():
 
 def test_instrument_must_be_tradable_symbol():
     r = raw()
-    r["instruments"]["ETHUSD"] = {"venue": "binance", "venue_symbol": "ETHUSDT", "base_asset": "ETH", "quote_ccy": "USDT"}
+    r["instruments"]["SOLUSD"] = {"venue": "binance", "venue_symbol": "SOLUSDT", "base_asset": "SOL", "quote_ccy": "USDT"}
     with pytest.raises(ValidationError, match="not in risk.symbols"):
         AppConfig.model_validate(r)
 
@@ -40,7 +40,8 @@ def test_foreign_quote_currency_requires_fx_rate():
 def test_base_currency_quote_needs_no_fx():
     r = raw()
     r["feeds"]["fx"] = {}
-    r["instruments"]["BTCUSD"]["quote_ccy"] = "USD"
+    for ins in r["instruments"].values():
+        ins["quote_ccy"] = "USD"
     AppConfig.model_validate(r)
 
 

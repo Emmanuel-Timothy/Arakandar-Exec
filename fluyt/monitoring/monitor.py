@@ -276,6 +276,25 @@ class Monitor:
         self.alerts.set_condition("loss_streak", pr is not None, Alert(
             "", W, "LOSING STREAK: new entries paused", f"{pr}. Exits still allowed."),
             "loss-streak pause over")
+        self._check_news()
+
+    def _check_news(self) -> None:
+        """News calendar (gate.blackout): stale -> WARNING; blackout windows -> INFO (log only by
+        default, so Telegram is not pinged for every scheduled release)."""
+        cal = getattr(self._gate, "blackout", None)
+        if cal is None or not callable(getattr(cal, "active", None)):
+            return
+        now = self._clock()
+        st = cal.stale_reason(now)
+        blocks = cal.cfg.on_stale == "block_entries"
+        self.alerts.set_condition("news_stale", st is not None, Alert(
+            "", W, "NEWS CALENDAR STALE" + (": new entries blocked" if blocks else ""),
+            f"{st}. " + ("Exits still allowed. " if blocks else "Entries NOT blocked around events. ")
+            + "Check internet access to the calendar source."), "news calendar refreshed")
+        act = cal.active(now)
+        self.alerts.set_condition("news_blackout", bool(act), Alert(
+            "", I, "News blackout: new entries paused in affected symbols",
+            "; ".join(e.label() for e in act[:5])), "news blackout over")
 
     def _check_position_prices(self) -> None:
         now, cfg = self._clock(), self._cfg

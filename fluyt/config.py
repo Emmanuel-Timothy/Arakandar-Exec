@@ -21,6 +21,7 @@ from fluyt.feeds.config import FeedsConfig
 from fluyt.instruments import Instrument
 from fluyt.models import AssetClass, TradingMode
 from fluyt.monitoring.config import MonitoringConfig
+from fluyt.news.config import NewsConfig
 from fluyt.strategy.config import StrategyConfig
 
 _Pos = Field(gt=0)
@@ -133,6 +134,7 @@ class AppConfig(_Strict):
     binance: BinanceConfig | None = None  # broker adapter; feed settings live under feeds.binance
     oanda: OandaConfig | None = None  # broker adapter; feed settings live under feeds.oanda
     monitoring: MonitoringConfig = MonitoringConfig()
+    news: NewsConfig = NewsConfig()  # scheduled-event entry blackouts (off unless enabled)
     backtest: BacktestConfig = BacktestConfig()  # simulation only; never read by live code
     strategies: dict[str, StrategyConfig] = {}  # name -> strategy; live only when enabled
 

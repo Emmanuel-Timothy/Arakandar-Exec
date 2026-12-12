@@ -39,6 +39,7 @@ from fluyt.feeds import FeedManager
 from fluyt.feeds.events import FeedEvent
 from fluyt.monitoring import AlertSink, Monitor, build_monitoring
 from fluyt.monitoring.heartbeat import ENV_URL as HEARTBEAT_ENV, Heartbeat
+from fluyt.news import EventCalendar, NewsFeed, build_calendar
 from fluyt.risk import KillSwitch, RiskGate
 from fluyt.risk.day import day_key
 
@@ -129,6 +130,7 @@ class Runtime:
                  alert_sinks: list[AlertSink] | None = None,
                  broker_kw: dict[str, Any] | None = None,
                  heartbeat_kw: dict[str, Any] | None = None,
+                 news_fetch: Callable[..., Any] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         preflight(app, broker, confirm_live=confirm_live)
         env = os.environ if env is None else env
@@ -136,7 +138,20 @@ class Runtime:
             raise StartupError(f"missing env vars: {', '.join(miss)}")
         self.app, self.broker_kind, self._clock = app, broker, clock
         self.kill = KillSwitch(app.risk.kill_switch_file, persist=app.risk.persist_kill_switch)
-        self.gate = RiskGate(app.risk, self.kill, quote_pnl_symbols=quote_pnl_symbols(app))
+        self.calendar: EventCalendar | None = None
+        self.news: NewsFeed | None = None
+        if app.news.enabled:  # entry blackouts around scheduled events (fluyt.news)
+            self.calendar = build_calendar(app.news, app.instruments,
+                                           {s: v.asset_class for s, v in app.risk.symbols.items()},
+                                           clock=clock)
+            self.news = NewsFeed(app.news, self.calendar, on_event=self._feed_event, clock=clock,
+                                 **({"fetch": news_fetch} if news_fetch else {}))
+            try:
+                self.news.load_startup()
+            except (OSError, ValueError) as e:
+                raise StartupError(f"news: {e}") from None
+        self.gate = RiskGate(app.risk, self.kill, quote_pnl_symbols=quote_pnl_symbols(app),
+                             blackout=self.calendar)
         self.journal = OrderJournal(app.executor.journal_path, fsync=app.executor.journal_fsync)
         try:
             self.journal.lock()
@@ -245,6 +260,8 @@ class Runtime:
                     asyncio.create_task(self._day_loop(), name="fluyt-day")]
         if self.heartbeat is not None:
             self._bg.append(asyncio.create_task(self.heartbeat.run(), name="fluyt-heartbeat"))
+        if self.news is not None:
+            self._bg.append(asyncio.create_task(self.news.run(), name="fluyt-news"))
 
     async def _recover(self) -> None:
         """Before the executor takes orders: settle the last run's loose ends."""
