@@ -61,6 +61,9 @@ class Fill:
     price: Decimal
     fee: Decimal
     ts: float
+    # Fill price in the instrument's QUOTE currency (e.g. JPY for AUD/JPY). Required by the risk gate
+    # for symbols whose P&L it tracks in the quote currency; price = quote_price x quote->base rate.
+    quote_price: Decimal | None = None
 
 
 @dataclass(slots=True)

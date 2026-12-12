@@ -116,3 +116,17 @@ def test_log_sink_never_blocks_when_full(tmp_path):
         return (tmp_path / "l.jsonl").read_text().count("\n")
 
     assert asyncio.run(go()) == 2
+
+
+def test_paper_broker_fill_carries_quote_price_with_same_slippage():
+    import asyncio as _a
+    from decimal import Decimal as _D
+    from fluyt.execution import PaperBroker, Quote
+    from fluyt.models import AssetClass as _AC, Order as _O, OrderType as _OT, Side as _S
+
+    class P:
+        def latest(self, s):
+            return Quote(_D("0.66"), 1.0, _D("100"))
+    b = PaperBroker(P(), slippage_bps=_D(10), fee_bps=_D(0))
+    f = _a.run(b.submit_order(_O("c", "AUDJPY", _AC.FX, _S.BUY, _D(1), _OT.MARKET, None, "s", 1.0, 1.0)))
+    assert f.price == _D("0.66") * _D("1.001") and f.quote_price == _D("100") * _D("1.001")

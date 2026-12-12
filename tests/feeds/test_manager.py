@@ -157,7 +157,8 @@ def test_oanda_feed_built_and_needs_env():
     app = _fx_app()
     fm = FM(app, None, env=FX_ENV)
     assert set(fm.feeds) == {"oanda"}
-    assert fm.feeds["oanda"].symbols == ["AUD_USD", "EUR_USD", "GBP_USD", "XAG_USD", "XAU_USD"]
+    assert fm.feeds["oanda"].symbols == ["AUD_JPY", "AUD_USD", "EUR_USD", "GBP_USD", "USD_JPY",
+                                         "XAG_USD", "XAU_USD"]
     with _pt.raises(RuntimeError, match="OANDA_PRACTICE_API_TOKEN"):
         FM(app, None, env={})
 
@@ -172,11 +173,12 @@ def test_market_hours_pause_stale_then_reopen():
     fm.start = lambda: None  # type: ignore[method-assign]
     fm._started_at = clock.t - 3600
     fm.check_stale()
-    assert len(ev.kinds(K.MARKET_CLOSED)) == 5 and not ev.kinds(K.SYMBOL_STALE)
+    assert len(ev.kinds(K.MARKET_CLOSED)) == 7 and not ev.kinds(K.SYMBOL_STALE)
     clock.t = datetime(2026, 1, 4, 17, 5, tzinfo=NY).timestamp()  # FX reopened, inside grace
     fm.check_stale()
     assert not ev.kinds(K.MARKET_OPEN)
     clock.t = datetime(2026, 1, 4, 17, 20, tzinfo=NY).timestamp()  # FX open, metals still closed
     fm.check_stale()
-    assert sorted(e.symbol for e in ev.kinds(K.MARKET_OPEN)) == ["AUDUSD", "EURUSD", "GBPUSD"]
-    assert sorted(e.symbol for e in ev.kinds(K.SYMBOL_STALE)) == ["AUDUSD", "EURUSD", "GBPUSD"]
+    fx = ["AUDJPY", "AUDUSD", "EURUSD", "GBPUSD", "USDJPY"]
+    assert sorted(e.symbol for e in ev.kinds(K.MARKET_OPEN)) == fx
+    assert sorted(e.symbol for e in ev.kinds(K.SYMBOL_STALE)) == fx

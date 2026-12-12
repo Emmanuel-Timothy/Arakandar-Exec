@@ -45,7 +45,7 @@ DETAILS = [
     {"name": "XAU_USD", "type": "METAL", "displayPrecision": 3, "tradeUnitsPrecision": 0,
      "minimumTradeSize": "1", "maximumOrderUnits": "5000"},
 ] + [{"name": n, "displayPrecision": dp, "tradeUnitsPrecision": 0, "minimumTradeSize": "1"}
-     for n, dp in (("GBP_USD", 5), ("AUD_USD", 5), ("XAG_USD", 4))]
+     for n, dp in (("GBP_USD", 5), ("AUD_USD", 5), ("XAG_USD", 4), ("USD_JPY", 3), ("AUD_JPY", 3))]
 
 
 class Clock:
@@ -186,7 +186,6 @@ def test_live_host_only_with_live_credentials() -> None:
 @pytest.mark.parametrize("change,match", [
     ("currency", "account currency is 'EUR'"),
     ("missing", "cannot trade"),
-    ("jpy", "quoted in another currency"),
 ])
 def test_start_fails_closed(change: str, match: str) -> None:
     async def go() -> None:
@@ -194,10 +193,8 @@ def test_start_fails_closed(change: str, match: str) -> None:
         insts = dict(INSTS)
         if change == "currency":
             fake.currency = "EUR"
-        elif change == "missing":
-            insts["NZDUSD"] = Inst("oanda", "NZD_USD", "NZD", "USD")
         else:
-            insts["USDJPY"] = Inst("oanda", "USD_JPY", "USD", "JPY")
+            insts["NZDUSD"] = Inst("oanda", "NZD_USD", "NZD", "USD")
         b = OandaBroker(OandaConfig(startup_retries=0), insts, to_base, creds(),
                         transport=httpx.MockTransport(fake.handler))
         with pytest.raises(RuntimeError, match=match):
@@ -218,6 +215,7 @@ def test_market_buy_body_and_fill() -> None:
                         "clientExtensions": {"id": "s-run1-1", "tag": "fluyt", "comment": "strat"},
                         "type": "MARKET", "timeInForce": "FOK"}
         assert (f.qty, f.price, f.fee, f.side, f.ts) == (Decimal(1000), Decimal("1.10000"), 0, Side.BUY, T0 + 0.5)
+        assert f.quote_price == Decimal("1.10000")
         await b.close()
     run(go())
 
@@ -339,13 +337,15 @@ def test_local_rate_cap() -> None:
     run(go())
 
 
-def test_jpy_quoted_symbol_refused_at_submit() -> None:
+def test_jpy_quoted_fill_carries_quote_price_and_usd_price() -> None:
     async def go() -> None:
-        b, fake, *_ = await started()
-        b._inst["USDJPY"] = Inst("oanda", "USD_JPY", "USD", "JPY")
-        with pytest.raises(BrokerError, match="P&L untracked"):
-            await b.submit_order(order("USDJPY"))
-        assert not fake.sent(f"{A}/orders", "POST")
+        fake, insts = FakeOanda(), {**INSTS, "AUDJPY": Inst("oanda", "AUD_JPY", "AUD", "JPY")}
+        b = OandaBroker(OandaConfig(), insts, lambda c, a: a * Decimal("0.0066") if c == "JPY" else a,
+                        creds(), transport=httpx.MockTransport(fake.handler))
+        await b.start()
+        fake.script[("POST", f"{A}/orders")] = [lambda r: fake.fill(fake.body(r), price="100.500")]
+        f = await b.submit_order(order("AUDJPY", qty="1000"))
+        assert f.quote_price == Decimal("100.500") and f.price == Decimal("100.500") * Decimal("0.0066")
         await b.close()
     run(go())
 
@@ -409,7 +409,8 @@ def test_from_config_needs_section_and_env() -> None:
         OandaBroker.from_config(app, None, to_base, env={})
     b = OandaBroker.from_config(app, None, to_base, env={"OANDA_PRACTICE_API_TOKEN": "t",
                                                          "OANDA_PRACTICE_ACCOUNT_ID": "1"})
-    assert not b.is_live and set(b._inst) == {"EURUSD", "GBPUSD", "AUDUSD", "XAUUSD", "XAGUSD"}
+    assert not b.is_live and set(b._inst) == {"EURUSD", "GBPUSD", "AUDUSD", "USDJPY", "AUDJPY",
+                                                "XAUUSD", "XAGUSD"}
     asyncio.run(b.close())
     with pytest.raises(RuntimeError, match="no `oanda:` section"):
         OandaBroker.from_config(app.model_copy(update={"oanda": None}), None, to_base, env={})

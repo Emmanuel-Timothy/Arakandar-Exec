@@ -16,8 +16,8 @@ Contract with the executor (fluyt.execution.broker), same shape as the Binance a
   instrument's tradeUnitsPrecision (never more than the risk gate approved).
 - Prices from OANDA are in the quote currency; converted with to_base(). Fees (commission +
   guaranteed-stop fee) are in the account currency, which start() requires to be the base currency.
-- Instruments quoted in another currency (USD_JPY, AUD_JPY) are REFUSED: the risk gate values a
-  position by its base asset only, so their P&L would be wrong (USD_JPY: always zero). See README.
+- Every Fill carries quote_price (fill price in the quote currency, e.g. JPY for AUD_JPY): the
+  risk gate needs it to track USD/JPY and AUD/JPY P&L in yen and convert it to USD.
 """
 from __future__ import annotations
 
@@ -156,10 +156,6 @@ class OandaBroker:
     # ---- lifecycle ---------------------------------------------------------------------
     async def start(self) -> None:
         """Check account currency and load instrument rules. Fails closed: no trading until done."""
-        bad = sorted(s for s, i in self._inst.items() if i.quote_ccy != self._base)
-        if bad:
-            raise RuntimeError(f"OANDA instruments quoted in another currency than {self._base} are "
-                               f"not tradable yet (risk gate cannot value their P&L): {bad}")
         r = dict(timeout=self._cfg.http_timeout_s + self._cfg.connect_timeout_s,
                  retries=self._cfg.startup_retries, backoff_base=0.5, backoff_max=5.0,
                  retry_on_timeout=True)
@@ -189,8 +185,6 @@ class OandaBroker:
         inst = self._inst.get(order.symbol)
         if inst is None:
             raise BrokerError(f"{order.symbol} is not mapped to oanda")
-        if inst.quote_ccy != self._base:
-            raise BrokerError(f"{order.symbol}: quoted in {inst.quote_ccy}, not tradable (P&L untracked)")
         if not _CID_RE.fullmatch(cid):
             raise BrokerError(f"client_order_id {cid!r} invalid for OANDA (1-128 of [A-Za-z0-9_.:/-])")
         if cid in self._sent:
@@ -327,7 +321,7 @@ class OandaBroker:
             ts = float(t.get("time"))  # Accept-Datetime-Format: UNIX
         except (TypeError, ValueError):
             ts = self._clock()
-        return Fill(o.client_order_id, o.symbol, o.asset_class, o.side, units, price, abs(fee), ts)
+        return Fill(o.client_order_id, o.symbol, o.asset_class, o.side, units, price, abs(fee), ts, price_q)
 
     def _vwap(self, t: dict[str, Any]) -> Decimal:
         """Exact per-unit fill price: from the trade legs if given, else fullVWAP, else price."""

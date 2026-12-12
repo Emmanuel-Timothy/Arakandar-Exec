@@ -30,7 +30,7 @@ class Gate:
     def __init__(self) -> None:
         self.prices: list[tuple[str, Decimal, float]] = []
 
-    def update_price(self, symbol: str, price: Decimal, ts: float) -> None:
+    def update_price(self, symbol: str, price: Decimal, ts: float, quote_price: Decimal | None = None) -> None:
         self.prices.append((symbol, price, ts))
 
 

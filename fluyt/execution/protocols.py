@@ -12,6 +12,7 @@ from fluyt.models import Fill, Order, RiskDecision
 class Quote:
     price: Decimal
     ts: float  # epoch secs of the tick
+    quote_price: Decimal | None = None  # same tick in the instrument's quote currency
 
 
 class PriceSource(Protocol):

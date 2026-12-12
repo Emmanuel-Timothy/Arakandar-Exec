@@ -59,12 +59,13 @@ def order_from_json(d: dict[str, Any]) -> Order:
 def fill_to_json(f: Fill) -> dict[str, Any]:
     return {"cid": f.client_order_id, "symbol": f.symbol, "ac": f.asset_class.value,
             "side": f.side.value, "qty": str(f.qty), "price": str(f.price), "fee": str(f.fee),
-            "ts": f.ts}
+            "ts": f.ts, "qp": None if f.quote_price is None else str(f.quote_price)}
 
 
 def fill_from_json(d: dict[str, Any]) -> Fill:
     return Fill(d["cid"], d["symbol"], AssetClass(d["ac"]), Side(d["side"]), Decimal(d["qty"]),
-                Decimal(d["price"]), Decimal(d["fee"]), float(d["ts"]))
+                Decimal(d["price"]), Decimal(d["fee"]), float(d["ts"]),
+                None if d.get("qp") is None else Decimal(d["qp"]))
 
 
 def positions_to_json(ps: dict[str, Position]) -> list[dict[str, Any]]:

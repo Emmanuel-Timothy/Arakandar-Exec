@@ -81,7 +81,7 @@ closed); for a testnet run you can use `USDT: {fixed_rate: 1}` instead.
 
 ## Forex and metals on OANDA (`fluyt/brokers/oanda`, `fluyt/feeds/oanda.py`)
 
-Separate config: `config/fluyt.fx.example.yaml` (EUR/USD, GBP/USD, AUD/USD, XAU/USD, XAG/USD).
+Separate config: `config/fluyt.fx.example.yaml` (EUR/USD, GBP/USD, AUD/USD, USD/JPY, AUD/JPY, XAU/USD, XAG/USD).
 
 ```bash
 cp config/fluyt.fx.example.yaml config/fluyt.fx.yaml
@@ -113,12 +113,16 @@ python -m fluyt.backtest download --config config/fluyt.fx.yaml --symbols EURUSD
 - **Market hours** (`Instrument.hours`: `24x7` | `fx` | `metals`, see `fluyt/markets.py`): while a
   session is closed, stale-price alerts are paused (one info note if a position is held over the
   weekend: gap risk). Holidays are not modelled.
-- **JPY-quoted pairs (USD/JPY, AUD/JPY) are backtest-only for now.** The risk gate values a position
-  as base-asset qty x price in USD. For a pair quoted in a floating foreign currency that ignores the
-  quote leg: USD/JPY P&L would always read zero and AUD/JPY would miss the JPY move on the whole
-  notional, so the daily loss limit would be blind. `python -m fluyt` refuses such instruments (and
-  the OANDA adapter refuses their orders) until the gate tracks quote-currency P&L. Backtests convert
-  JPY at one fixed `backtest.fx_rates.JPY` (set it near the period average).
+- **JPY-quoted pairs (USD/JPY, AUD/JPY): quote-currency P&L.** The risk gate normally values a
+  position as base-asset qty x price in USD, which ignores the quote leg (USD/JPY P&L would always
+  read zero). For instruments quoted in a floating currency (`quote_pnl_symbols`: quote currency not
+  the base and not a peg, i.e. no `fixed_rate` and `max_deviation_pct` > 2) the gate keeps the entry
+  price in yen and books realized = (exit - entry) JPY x qty x rate at the fill, unrealized =
+  (mark - entry) JPY x qty x latest rate. Limits and notionals stay in USD. Fills must carry
+  `Fill.quote_price` (OANDA and sim do; `--broker binance` is refused for such configs); a fill
+  without it trips the kill switch. The yen entry price is journaled, so restarts keep it. The JPY
+  rate comes live from the USD_JPY stream; when stale, JPY pairs go stale and orders are rejected.
+  Backtests convert JPY at one fixed `backtest.fx_rates.JPY`.
 - **Forex backtests**: mid candles, so set `fee_bps: 0` and `slippage_bps` to about half the spread;
   `max_volume_participation: null` is required (OANDA volume is a tick count); weekends show up as
   "missing bars" warnings. Live strategy warm-up from OANDA candles is not implemented yet
