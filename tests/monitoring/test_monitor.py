@@ -297,3 +297,28 @@ def test_entry_guard_alerts_fire_and_resolve():
         assert "RESOLVED: REDUCE-ONLY: new entries blocked" in titles
         assert "RESOLVED: LOSING STREAK: new entries paused" in titles
     run(fn)
+
+
+def test_leverage_and_margin_alerts_fire_and_resolve():
+    from decimal import Decimal as Dm
+    st = {"leverage": Dm("0.5"), "max": Dm("1.5"), "equity": Dm(10_000), "margin_level_pct": Dm(6000),
+          "stop_out_level_pct": Dm(50), "account_age_s": 5.0, "account_fresh": True,
+          "require_broker_equity": True, "margin_alert_level_pct": Dm(500)}
+
+    async def fn(h):
+        h.gate.leverage_status = lambda now: dict(st)
+        assert not any("LEVERAGE" in t or "MARGIN" in t or "EQUITY" in t for t in await h.step())
+        st.update(leverage=Dm("1.8"), margin_level_pct=Dm(300), account_fresh=False)
+        titles = await h.step()
+        assert any("EFFECTIVE LEVERAGE ABOVE CAP" in t for t in titles)
+        assert any("NO FRESH BROKER EQUITY" in t for t in titles)
+        assert not any("MARGIN LEVEL LOW" in t for t in titles)  # stale level is not trusted
+        st.update(account_fresh=True)
+        titles = await h.step()
+        assert any("BROKER MARGIN LEVEL LOW" in t for t in titles)
+        st.update(leverage=Dm("0.5"), margin_level_pct=Dm(6000))
+        titles = await h.step()
+        assert "RESOLVED: EFFECTIVE LEVERAGE ABOVE CAP: new entries blocked" in titles
+        assert "RESOLVED: BROKER MARGIN LEVEL LOW: close to stop-out" in titles
+        assert "RESOLVED: NO FRESH BROKER EQUITY: new entries blocked" in titles
+    run(fn)

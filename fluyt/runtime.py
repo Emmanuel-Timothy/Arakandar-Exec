@@ -80,6 +80,10 @@ class StartupError(RuntimeError):
     """Refused to start: config/env is unsafe or incomplete. Nothing was placed."""
 
 
+# Brokers whose adapter has get_account (equity + margin level for risk.leverage).
+ACCOUNT_BROKERS = frozenset({"oanda", "mt5"})
+
+
 def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None:
     """Safety checks before anything is built. Raises StartupError."""
     if app.risk.kill_switch_file is None:
@@ -96,6 +100,10 @@ def preflight(app: AppConfig, broker: BrokerKind, *, confirm_live: bool) -> None
             raise StartupError("live config needs a real broker (--broker binance|oanda|mt5)")
         if not confirm_live:
             raise StartupError("config is LIVE (real money). Pass --confirm-live to start.")
+    lev = app.risk.leverage
+    if lev is not None and lev.require_broker_equity and app.is_live and broker.value not in ACCOUNT_BROKERS:
+        raise StartupError(f"risk.leverage.require_broker_equity needs a broker that reports account equity "
+                           f"({', '.join(sorted(ACCOUNT_BROKERS))}); --broker {broker.value} does not")
     if broker is BrokerKind.BINANCE:
         if app.binance is None:
             raise StartupError("--broker binance needs a `binance:` section in the config")
@@ -164,7 +172,14 @@ class Runtime:
                 self.news.load_startup()
             except (OSError, ValueError) as e:
                 raise StartupError(f"news: {e}") from None
-        self.gate = RiskGate(app.risk, self.kill, quote_pnl_symbols=quote_pnl_symbols(app),
+        risk = app.risk
+        if risk.leverage is not None and risk.leverage.require_broker_equity and broker.value not in ACCOUNT_BROKERS:
+            # Paper only (preflight refuses live): the cap uses capital + P&L instead.
+            log.warning("--broker %s reports no account equity: risk.leverage.require_broker_equity "
+                        "ignored for this paper run", broker.value)
+            risk = risk.model_copy(update={"leverage": risk.leverage.model_copy(
+                update={"require_broker_equity": False})})
+        self.gate = RiskGate(risk, self.kill, quote_pnl_symbols=quote_pnl_symbols(app),
                              blackout=self.calendar)
         self.journal = OrderJournal(app.executor.journal_path, fsync=app.executor.journal_fsync)
         try:
@@ -304,6 +319,10 @@ class Runtime:
         except Exception as e:  # noqa: BLE001 - unverified positions: do not trade on them
             self.kill.trip(f"startup position check failed: {e!r}")
             self.sink.emit("reconciler_error", error=f"startup position check: {e!r}")
+        try:
+            await self.reconciler.check_account()
+        except Exception as e:  # noqa: BLE001 - entries wait for a snapshot if one is required
+            self.sink.emit("reconciler_error", error=f"startup account check: {e!r}")
 
     async def _roll_day_if_needed(self) -> None:
         day = day_key(self._clock(), self.app.risk.day_rollover_utc)

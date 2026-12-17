@@ -277,6 +277,34 @@ class Monitor:
             "", W, "LOSING STREAK: new entries paused", f"{pr}. Exits still allowed."),
             "loss-streak pause over")
         self._check_news()
+        self._check_leverage()
+
+    def _check_leverage(self) -> None:
+        """risk.leverage: effective leverage above the cap (after losses), broker margin level near
+        stop-out, broker equity snapshot missing when required."""
+        fn = getattr(self._gate, "leverage_status", None)
+        st = fn(self._clock()) if callable(fn) else None
+        if not st:
+            return
+        lev, mx = st["leverage"], st["max"]
+        self.alerts.set_condition("leverage_high", lev is not None and lev > mx, lambda: Alert(
+            "", W, "EFFECTIVE LEVERAGE ABOVE CAP: new entries blocked",
+            f"{lev:.2f}x > {mx}x (equity {st['equity']:.2f}). Exits still allowed; nothing is closed "
+            "automatically."), "leverage back under the cap")
+        ml, alert = st["margin_level_pct"], st["margin_alert_level_pct"]
+        low = st["account_fresh"] and ml is not None and ml < alert
+        so = st["stop_out_level_pct"]
+        self.alerts.set_condition("margin_level_low", low, lambda: Alert(
+            "", C, "BROKER MARGIN LEVEL LOW: close to stop-out",
+            f"Margin level {ml:.0f}% (alert below {alert}%"
+            + (f", broker stops out at {so}%" if so is not None else "")
+            + "). New entries blocked. Check the account; reduce positions."), "margin level recovered")
+        stale = bool(st["require_broker_equity"]) and not st["account_fresh"]
+        age = st["account_age_s"]
+        self.alerts.set_condition("account_stale", stale, lambda: Alert(
+            "", W, "NO FRESH BROKER EQUITY: new entries blocked",
+            f"Last account snapshot: {'never' if age is None else f'{age:.0f}s ago'}. "
+            "Exits still allowed."), "broker equity available again")
 
     def _check_news(self) -> None:
         """News calendar (gate.blackout): stale -> WARNING; blackout windows -> INFO (log only by

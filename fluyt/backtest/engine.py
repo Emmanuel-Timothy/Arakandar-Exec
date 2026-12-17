@@ -3,7 +3,7 @@ REAL RiskGate -> SimBroker. Same strategy object and order path as live; only th
 clock and the price source are simulated.
 
 Event order per timestamp: day rollover (gate.reset_day), marks for every bar closing now
-(price source + gate.update_price), daily-loss flatten if configured, then each bar goes to the
+(price source + gate.update_price), simulated account equity (gate.update_account), daily-loss flatten if configured, then each bar goes to the
 strategy and its orders are submitted and awaited one by one.
 
 Heavy: runs synchronously on its own event loop. From a live process use run_backtest_in_process
@@ -27,7 +27,7 @@ from fluyt.backtest.config import BacktestConfig
 from fluyt.backtest.metrics import Metrics, compute
 from fluyt.execution.executor import ExecStatus, ExecutionReport, OrderExecutor
 from fluyt.execution.protocols import Quote
-from fluyt.models import Fill, Order, RiskDecision
+from fluyt.models import AccountState, Fill, Order, RiskDecision
 from fluyt.news.calendar import EventCalendar, build_calendar, load_csv
 from fluyt.risk.gate import RiskGate
 from fluyt.risk.kill_switch import KillSwitch
@@ -196,6 +196,8 @@ async def run_backtest(app: AppConfig, strategy: StrategyFactory, bars: Mapping[
                 prices.quotes[b.symbol] = Quote(b.close, b.end_ts)
                 marks[b.symbol] = b.close
                 gate.update_price(b.symbol, b.close, b.end_ts)
+            # The simulated account's equity, like the live reconciler's broker snapshot (risk.leverage).
+            gate.update_account(AccountState(broker.equity(marks), Decimal(0), ts))
             if gate.halted:
                 if gate.daily_loss_hit and not halt_flattened:
                     halts += 1
