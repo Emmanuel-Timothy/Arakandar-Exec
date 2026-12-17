@@ -13,7 +13,11 @@ Reconciler.check_positions()   gate positions vs the broker. Spot brokers (Balan
                                beyond tolerance either way (longs AND shorts) trips it.
 Reconciler.check_account()     margin/CFD brokers with get_account (AccountSource): equity and
                                margin level -> RiskGate.update_account, for the effective-leverage
-                               cap (risk.leverage) and the monitor's margin alerts.
+                               cap (risk.leverage) and the monitor's margin alerts. Leveraged
+                               brokers with get_liquidation_prices (LiquidationSource, Binance
+                               USD-M): liquidation prices -> RiskGate.update_liquidation, and a
+                               liquidation_risk alert for a position nearer than
+                               risk.margin.min_liquidation_distance_pct. Never places orders.
 Reconciler.run()               all of the above on a timer, off the order path.
 
 Nothing here resets the kill switch. An order the broker still cannot answer for at startup trips
@@ -196,7 +200,30 @@ class Reconciler:
             get, timeout=c.broker_timeout_s, retries=c.broker_retries,
             backoff_base=c.backoff_base_s, backoff_max=c.backoff_max_s, retry_on_timeout=True)
         self._gate.update_account(acct)
+        await self.check_liquidation()
         return acct
+
+    async def check_liquidation(self) -> bool | None:
+        """Exchange liquidation prices into the gate; True ok, False alert raised, None skipped."""
+        get = getattr(self._broker, "get_liquidation_prices", None)
+        mc = self._gate.cfg.margin
+        if get is None or mc is None:
+            return None
+        c = self._cfg
+        ts = self._clock()
+        liq: dict[str, Decimal] = await call_with_retry(
+            get, timeout=c.broker_timeout_s, retries=c.broker_retries, backoff_base=c.backoff_base_s,
+            backoff_max=c.backoff_max_s, retry_on_timeout=True)
+        self._gate.update_liquidation(liq, ts)
+        ok = True
+        for sym, px in sorted(liq.items()):
+            dist = self._gate.liquidation_distance_pct(sym)
+            if dist is not None and dist < mc.min_liquidation_distance_pct:
+                ok = False
+                self._sink.emit("liquidation_risk", symbol=sym, distance_pct=f"{dist:.1f}",
+                                liquidation=str(px), mark=str(self._gate.mark_price(sym)),
+                                min_pct=str(mc.min_liquidation_distance_pct))
+        return ok
 
     # ---- background loop --------------------------------------------------------------------
     async def run(self) -> None:

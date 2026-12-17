@@ -298,3 +298,28 @@ def test_tick_checks_account_every_period(tmp_path):
     e.clock.t += 25
     run(e.rec.tick())
     assert b.calls == 2
+
+
+class LiqBroker(AccountBroker):
+    def __init__(self, liq: dict[str, str]) -> None:
+        super().__init__()
+        self.liq = {k: D(v) for k, v in liq.items()}
+
+    async def get_liquidation_prices(self):
+        return dict(self.liq)
+
+
+def test_check_account_also_reads_liquidation_and_warns(tmp_path):
+    from tests.risk.test_margin import mcfg, po
+    b = LiqBroker({"BTCP": "85000"})
+    e = Env(tmp_path, broker=b)
+    e.rec._broker = b
+    e.gate = e.rec._gate = RiskGate(mcfg(), e.kill)
+    run(e.rec.check_account())
+    o = po("BTCP", Side.BUY, "0.05")
+    assert e.gate.check(o, D(100_000), 1_000_000.0)
+    e.gate.on_fill(fill_for(o, "100000"))
+    assert run(e.rec.check_liquidation()) is False
+    assert e.gate.liquidation_distance_pct("BTCP") == D(15) and not e.kill.is_tripped
+    assert e.gate.check(po("BTCP", Side.BUY, "0.001"), D(100_000), 1_000_000.0).code == "liquidation_distance"
+    assert run(Env(tmp_path).rec.check_liquidation()) is None  # no capability

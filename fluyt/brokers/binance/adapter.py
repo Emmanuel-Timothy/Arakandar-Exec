@@ -28,7 +28,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, Self
 from urllib.parse import urlencode
 
 import httpx
@@ -149,21 +149,33 @@ def _fmt(x: Decimal) -> str:
     return s.rstrip("0").rstrip(".") if "." in s else s
 
 
-class BinanceBroker:
-    """Binance spot. Testnet unless constructed with live=True (from_config: AppConfig.is_live)."""
+class BinanceRestBase:
+    """Shared Binance REST plumbing (spot and USD-M futures): HMAC signing, clock sync, rate-limit
+    budget, error classification and the get_order reconcile loop. Subclasses set the class
+    constants below and implement start/submit_order/cancel_all/_fill_from_query."""
+
+    VENUE = "binance"
+    MAINNET_URL = MAINNET_URL
+    TESTNET_URL = TESTNET_URL
+    ENV_LIVE = ENV_LIVE
+    ENV_TESTNET = ENV_TESTNET
+    CONFIG_SECTION = "binance"  # AppConfig attribute holding this adapter's config
+    TIME_PATH = "/api/v3/time"
+    ORDER_PATH = "/api/v3/order"
+    ORDER_QUERY_WEIGHT = 4
 
     def __init__(self, cfg: BinanceConfig, instruments: Mapping[str, Instrument], to_base: ToBase,
                  api_key: str, api_secret: str, *, live: bool,
                  transport: httpx.AsyncBaseTransport | None = None,
                  clock: Callable[[], float] = time.time, emit: Emit | None = None) -> None:
-        self._inst = {k: v for k, v in instruments.items() if v.venue == VENUE}
+        self._inst = {k: v for k, v in instruments.items() if v.venue == self.VENUE}
         if not self._inst:
-            raise ValueError("no instruments with venue 'binance'")
+            raise ValueError(f"no instruments with venue {self.VENUE!r}")
         self._cfg, self._to_base, self._clock = cfg, to_base, clock
         self._emit: Emit = emit or (lambda *a, **k: None)
         self._live = live
         self._secret = _Secret(api_secret)
-        self.base_url = MAINNET_URL if live else TESTNET_URL
+        self.base_url = self.MAINNET_URL if live else self.TESTNET_URL
         self._http = httpx.AsyncClient(
             base_url=self.base_url, transport=transport,
             timeout=httpx.Timeout(cfg.http_timeout_s, connect=cfg.connect_timeout_s),
@@ -178,7 +190,7 @@ class BinanceBroker:
         self._sent: dict[str, tuple[Order, float]] = {}  # cid -> (order, signed timestamp s)
 
     def __repr__(self) -> str:
-        return f"BinanceBroker(live={self._live}, url={self.base_url})"
+        return f"{type(self).__name__}(live={self._live}, url={self.base_url})"
 
     @property
     def is_live(self) -> bool:
@@ -187,21 +199,186 @@ class BinanceBroker:
     @classmethod
     def from_config(cls, app: AppConfig, instruments: Mapping[str, Instrument] | None,
                     to_base: ToBase, env: Mapping[str, str] | None = None,
-                    **kw: Any) -> BinanceBroker:
+                    **kw: Any) -> Self:
         """Mainnet only when app.is_live (mode: live + live_confirmed: true). Keys only from env,
         with different variable names per network so a mainnet key is never used on testnet.
         instruments=None uses app.instruments; to_base is normally FeedManager.fx.to_base."""
         if instruments is None:
             instruments = app.instruments
-        if app.binance is None:
-            raise RuntimeError("config has no `binance:` section")
+        section = getattr(app, cls.CONFIG_SECTION)
+        if section is None:
+            raise RuntimeError(f"config has no `{cls.CONFIG_SECTION}:` section")
         env = os.environ if env is None else env
         live = app.is_live
-        kn, sn = ENV_LIVE if live else ENV_TESTNET
+        kn, sn = cls.ENV_LIVE if live else cls.ENV_TESTNET
         key, secret = env.get(kn, ""), env.get(sn, "")
         if not key or not secret:
             raise RuntimeError(f"{kn} and {sn} must be set")
-        return cls(app.binance, instruments, to_base, key, secret, live=live, **kw)
+        return cls(section, instruments, to_base, key, secret, live=live, **kw)
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    def _set_limiters(self, info: dict[str, Any]) -> None:
+        """Weight / order-count budgets from an exchangeInfo `rateLimits` list (same shape on
+        spot and futures; counts come back in X-MBX-USED-WEIGHT-* / X-MBX-ORDER-COUNT-* headers)."""
+        self._limiters = [
+            _Limiter(f"x-mbx-{'used-weight' if rl['rateLimitType'] == 'REQUEST_WEIGHT' else 'order-count'}"
+                     f"-{rl['intervalNum']}{rl['interval'][0]}".lower(),
+                     int(rl["intervalNum"]) * _INTERVAL_S[rl["interval"][0]], int(rl["limit"]),
+                     rl["rateLimitType"] == "ORDERS")
+            for rl in info.get("rateLimits", []) if rl.get("rateLimitType") in ("REQUEST_WEIGHT", "ORDERS")
+        ]
+
+    # ---- reconcile -------------------------------------------------------------------
+    async def get_order(self, client_order_id: str) -> Fill | None:
+        sent = self._sent.get(client_order_id)
+        order = sent[0] if sent else None
+        insts = [(order.symbol, self._inst[order.symbol])] if order else list(self._inst.items())
+        deadline = (sent[1] + self._cfg.recv_window_ms / 1000 + self._cfg.not_found_grace_s
+                    if sent and sent[1] else 0.0)
+        waited = 0.0
+        while True:
+            for sym, inst in insts:
+                try:
+                    data = await self._read("GET", self.ORDER_PATH, {
+                        "symbol": inst.venue_symbol, "origClientOrderId": client_order_id},
+                        signed=True, weight=self.ORDER_QUERY_WEIGHT)
+                except BrokerOrderNotFound:
+                    continue
+                return await self._fill_from_query(client_order_id, sym, inst, order, data)
+            remaining = deadline - self._server_now()
+            if remaining <= 0:
+                raise BrokerOrderNotFound(client_order_id)
+            budget = self._cfg.reconcile_max_wait_s - waited
+            if budget <= 0:  # still inside recvWindow: a late arrival could still be accepted
+                raise TransientBrokerError("order not visible yet; recvWindow not elapsed")
+            step = min(remaining, budget, 0.25)
+            await asyncio.sleep(step)
+            waited += step
+
+    async def _fill_from_query(self, cid: str, sym: str, inst: Instrument, order: Order | None,
+                               data: Any) -> Fill:
+        raise NotImplementedError
+
+    @staticmethod
+    def _dec(v: Any) -> Decimal:
+        try:
+            d = Decimal(str(v))
+        except (InvalidOperation, ValueError):
+            raise BinanceUnknownStatus(f"unparseable number {v!r}") from None
+        if not d.is_finite():
+            raise BinanceUnknownStatus(f"non-finite number {v!r}")
+        return d
+
+    # ---- transport ---------------------------------------------------------------------
+    def _server_now(self) -> float:
+        return self._clock() + self._offset_ms / 1000
+
+    def _mark_sent(self, order: Order, ts_ms: int) -> None:
+        self._sent[order.client_order_id] = (order, ts_ms / 1000)
+
+    async def _sync_time(self) -> None:
+        t0 = self._clock()
+        data = await self._read("GET", self.TIME_PATH, None, weight=1)
+        t1 = self._clock()
+        self._offset_ms = float(data["serverTime"]) - (t0 + t1) / 2 * 1000
+        self._resync = False
+
+    async def _read(self, method: str, path: str, params: dict[str, str] | None, *,
+                    signed: bool = False, weight: int = 1) -> Any:
+        """Non-order requests: safe to repeat, so an unknown outcome is just transient."""
+        try:
+            return await self._send(method, path, params, signed=signed, weight=weight)
+        except BinanceUnknownStatus as e:
+            raise TransientBrokerError(str(e)) from None
+
+    def _check_budget(self, weight: int, is_order: bool) -> None:
+        now = self._server_now()
+        if now < self._blocked_until:
+            raise TransientBrokerError(f"Binance rate limit: blocked for {self._blocked_until - now:.1f}s")
+        for lim in self._limiters:
+            if lim.is_order and not is_order:
+                continue
+            win, used = self._usage.get(lim.header, (-1, 0))
+            if win != int(now // lim.window_s):
+                used = 0
+            cost = 1 if lim.is_order else weight
+            if used + cost > lim.limit * self._cfg.rate_limit_headroom:
+                raise TransientBrokerError(f"Binance rate limit headroom: {lim.header}={used}/{lim.limit}")
+
+    def _record_usage(self, headers: httpx.Headers) -> None:
+        now = self._server_now()
+        for lim in self._limiters:
+            v = headers.get(lim.header)
+            if v is not None and v.isdigit():
+                self._usage[lim.header] = (int(now // lim.window_s), int(v))
+
+    async def _send(self, method: str, path: str, params: dict[str, str] | None, *,
+                    signed: bool = False, weight: int = 1, is_order: bool = False,
+                    on_sign: Callable[[int], None] | None = None) -> Any:
+        self._check_budget(weight, is_order)
+        if signed and self._resync and path != self.TIME_PATH:
+            await self._sync_time()
+        p = dict(params or {})
+        if signed:
+            ts = int(self._clock() * 1000 + self._offset_ms)
+            p.update(recvWindow=str(self._cfg.recv_window_ms), timestamp=str(ts))
+            payload = urlencode(p)
+            sig = hmac.new(self._secret.get().encode(), payload.encode(), hashlib.sha256).hexdigest()
+            payload = f"{payload}&signature={sig}"
+            if on_sign is not None:
+                on_sign(ts)
+        else:
+            payload = urlencode(p)
+        try:
+            if method == "POST":
+                r = await self._http.post(path, content=payload, headers={
+                    "Content-Type": "application/x-www-form-urlencoded"})
+            else:
+                r = await self._http.request(method, f"{path}?{payload}" if payload else path)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+            raise TransientBrokerError(f"{path}: not sent ({type(e).__name__})") from None
+        except httpx.HTTPError as e:  # sent, outcome unknown. No str(e): it may echo the URL.
+            raise BinanceUnknownStatus(f"{path}: {type(e).__name__}") from None
+        return self._handle(path, r)
+
+    def _handle(self, path: str, r: httpx.Response) -> Any:
+        self._record_usage(r.headers)
+        sc = r.status_code
+        if sc in (418, 429):
+            try:
+                wait = float(r.headers.get("retry-after", ""))
+            except ValueError:
+                wait = 60.0 if sc == 418 else 1.0
+            self._blocked_until = max(self._blocked_until, self._server_now() + wait)
+            self._emit("binance_rate_limited", status=sc, retry_after=wait)
+            raise TransientBrokerError(f"{path}: HTTP {sc} rate limited, retry after {wait:g}s")
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if sc >= 500:
+            raise BinanceUnknownStatus(f"{path}: HTTP {sc}")
+        if 200 <= sc < 300:
+            if data is None:
+                raise BinanceUnknownStatus(f"{path}: HTTP {sc} with unparseable body")
+            return data
+        code = data.get("code") if isinstance(data, dict) else None
+        msg = str(data.get("msg", ""))[:_MAX_MSG] if isinstance(data, dict) else ""
+        if code in _UNKNOWN_CODES:
+            raise BinanceUnknownStatus(f"{path}: code={code} {msg}")
+        if code == _BAD_TIMESTAMP:
+            self._resync = True
+        if code in _RETRY_CODES:
+            raise TransientBrokerError(f"{path}: code={code} {msg}")
+        if code == _ORDER_NOT_FOUND:
+            raise BrokerOrderNotFound(f"{path}: {msg}")
+        raise BinanceApiError(path, sc, code, msg)
+
+
+class BinanceBroker(BinanceRestBase):
+    """Binance spot. Testnet unless constructed with live=True (from_config: AppConfig.is_live)."""
 
     # ---- lifecycle ---------------------------------------------------------------------
     async def start(self) -> None:
@@ -219,18 +396,9 @@ class BinanceBroker:
         if missing:
             raise RuntimeError(f"Binance does not list {missing}")
         self._rules = {s: SymbolRules.parse(by_sym[s]) for s in syms}
-        self._limiters = [
-            _Limiter(f"x-mbx-{'used-weight' if rl['rateLimitType'] == 'REQUEST_WEIGHT' else 'order-count'}"
-                     f"-{rl['intervalNum']}{rl['interval'][0]}".lower(),
-                     int(rl["intervalNum"]) * _INTERVAL_S[rl["interval"][0]], int(rl["limit"]),
-                     rl["rateLimitType"] == "ORDERS")
-            for rl in info.get("rateLimits", []) if rl.get("rateLimitType") in ("REQUEST_WEIGHT", "ORDERS")
-        ]
+        self._set_limiters(info)
         self._started = True
         self._emit("binance_started", live=self._live, symbols=syms)
-
-    async def close(self) -> None:
-        await self._http.aclose()
 
     # ---- Broker protocol ---------------------------------------------------------------
     async def submit_order(self, order: Order) -> Fill:
@@ -262,32 +430,6 @@ class BinanceBroker:
             raise BrokerError(f"IOC order {status} with nothing filled")
         fills = data.get("fills") or []
         return self._make_fill(order, inst, data, fills, data.get("transactTime"))
-
-    async def get_order(self, client_order_id: str) -> Fill | None:
-        sent = self._sent.get(client_order_id)
-        order = sent[0] if sent else None
-        insts = [(order.symbol, self._inst[order.symbol])] if order else list(self._inst.items())
-        deadline = (sent[1] + self._cfg.recv_window_ms / 1000 + self._cfg.not_found_grace_s
-                    if sent and sent[1] else 0.0)
-        waited = 0.0
-        while True:
-            for sym, inst in insts:
-                try:
-                    data = await self._read("GET", "/api/v3/order", {
-                        "symbol": inst.venue_symbol, "origClientOrderId": client_order_id},
-                        signed=True, weight=4)
-                except BrokerOrderNotFound:
-                    continue
-                return await self._fill_from_query(client_order_id, sym, inst, order, data)
-            remaining = deadline - self._server_now()
-            if remaining <= 0:
-                raise BrokerOrderNotFound(client_order_id)
-            budget = self._cfg.reconcile_max_wait_s - waited
-            if budget <= 0:  # still inside recvWindow: a late arrival could still be accepted
-                raise TransientBrokerError("order not visible yet; recvWindow not elapsed")
-            step = min(remaining, budget, 0.25)
-            await asyncio.sleep(step)
-            waited += step
 
     async def cancel_all(self) -> None:
         """Cancel open orders on every mapped symbol. IOC orders never rest, so this is a backstop."""
@@ -411,118 +553,3 @@ class BinanceBroker:
             ts = self._clock()
         return Fill(o.client_order_id, o.symbol, o.asset_class, o.side, executed, price,
                     fee + fee_other, ts)
-
-    @staticmethod
-    def _dec(v: Any) -> Decimal:
-        try:
-            d = Decimal(str(v))
-        except (InvalidOperation, ValueError):
-            raise BinanceUnknownStatus(f"unparseable number {v!r}") from None
-        if not d.is_finite():
-            raise BinanceUnknownStatus(f"non-finite number {v!r}")
-        return d
-
-    # ---- transport ---------------------------------------------------------------------
-    def _server_now(self) -> float:
-        return self._clock() + self._offset_ms / 1000
-
-    def _mark_sent(self, order: Order, ts_ms: int) -> None:
-        self._sent[order.client_order_id] = (order, ts_ms / 1000)
-
-    async def _sync_time(self) -> None:
-        t0 = self._clock()
-        data = await self._read("GET", "/api/v3/time", None, weight=1)
-        t1 = self._clock()
-        self._offset_ms = float(data["serverTime"]) - (t0 + t1) / 2 * 1000
-        self._resync = False
-
-    async def _read(self, method: str, path: str, params: dict[str, str] | None, *,
-                    signed: bool = False, weight: int = 1) -> Any:
-        """Non-order requests: safe to repeat, so an unknown outcome is just transient."""
-        try:
-            return await self._send(method, path, params, signed=signed, weight=weight)
-        except BinanceUnknownStatus as e:
-            raise TransientBrokerError(str(e)) from None
-
-    def _check_budget(self, weight: int, is_order: bool) -> None:
-        now = self._server_now()
-        if now < self._blocked_until:
-            raise TransientBrokerError(f"Binance rate limit: blocked for {self._blocked_until - now:.1f}s")
-        for lim in self._limiters:
-            if lim.is_order and not is_order:
-                continue
-            win, used = self._usage.get(lim.header, (-1, 0))
-            if win != int(now // lim.window_s):
-                used = 0
-            cost = 1 if lim.is_order else weight
-            if used + cost > lim.limit * self._cfg.rate_limit_headroom:
-                raise TransientBrokerError(f"Binance rate limit headroom: {lim.header}={used}/{lim.limit}")
-
-    def _record_usage(self, headers: httpx.Headers) -> None:
-        now = self._server_now()
-        for lim in self._limiters:
-            v = headers.get(lim.header)
-            if v is not None and v.isdigit():
-                self._usage[lim.header] = (int(now // lim.window_s), int(v))
-
-    async def _send(self, method: str, path: str, params: dict[str, str] | None, *,
-                    signed: bool = False, weight: int = 1, is_order: bool = False,
-                    on_sign: Callable[[int], None] | None = None) -> Any:
-        self._check_budget(weight, is_order)
-        if signed and self._resync and path != "/api/v3/time":
-            await self._sync_time()
-        p = dict(params or {})
-        if signed:
-            ts = int(self._clock() * 1000 + self._offset_ms)
-            p.update(recvWindow=str(self._cfg.recv_window_ms), timestamp=str(ts))
-            payload = urlencode(p)
-            sig = hmac.new(self._secret.get().encode(), payload.encode(), hashlib.sha256).hexdigest()
-            payload = f"{payload}&signature={sig}"
-            if on_sign is not None:
-                on_sign(ts)
-        else:
-            payload = urlencode(p)
-        try:
-            if method == "POST":
-                r = await self._http.post(path, content=payload, headers={
-                    "Content-Type": "application/x-www-form-urlencoded"})
-            else:
-                r = await self._http.request(method, f"{path}?{payload}" if payload else path)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
-            raise TransientBrokerError(f"{path}: not sent ({type(e).__name__})") from None
-        except httpx.HTTPError as e:  # sent, outcome unknown. No str(e): it may echo the URL.
-            raise BinanceUnknownStatus(f"{path}: {type(e).__name__}") from None
-        return self._handle(path, r)
-
-    def _handle(self, path: str, r: httpx.Response) -> Any:
-        self._record_usage(r.headers)
-        sc = r.status_code
-        if sc in (418, 429):
-            try:
-                wait = float(r.headers.get("retry-after", ""))
-            except ValueError:
-                wait = 60.0 if sc == 418 else 1.0
-            self._blocked_until = max(self._blocked_until, self._server_now() + wait)
-            self._emit("binance_rate_limited", status=sc, retry_after=wait)
-            raise TransientBrokerError(f"{path}: HTTP {sc} rate limited, retry after {wait:g}s")
-        try:
-            data = r.json()
-        except ValueError:
-            data = None
-        if sc >= 500:
-            raise BinanceUnknownStatus(f"{path}: HTTP {sc}")
-        if 200 <= sc < 300:
-            if data is None:
-                raise BinanceUnknownStatus(f"{path}: HTTP {sc} with unparseable body")
-            return data
-        code = data.get("code") if isinstance(data, dict) else None
-        msg = str(data.get("msg", ""))[:_MAX_MSG] if isinstance(data, dict) else ""
-        if code in _UNKNOWN_CODES:
-            raise BinanceUnknownStatus(f"{path}: code={code} {msg}")
-        if code == _BAD_TIMESTAMP:
-            self._resync = True
-        if code in _RETRY_CODES:
-            raise TransientBrokerError(f"{path}: code={code} {msg}")
-        if code == _ORDER_NOT_FOUND:
-            raise BrokerOrderNotFound(f"{path}: {msg}")
-        raise BinanceApiError(path, sc, code, msg)

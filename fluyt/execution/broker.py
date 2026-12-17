@@ -51,6 +51,23 @@ class BalanceSource(Protocol):
         ...
 
 
+class PositionSource(Protocol):
+    """Optional capability of margin/CFD brokers: signed net position per internal symbol
+    (+ long, - short). The reconciler then checks positions two-sided."""
+
+    def position_symbols(self) -> list[str]: ...
+
+    async def get_positions(self) -> dict[str, Decimal]: ...
+
+
+class LiquidationSource(Protocol):
+    """Optional capability of leveraged brokers (e.g. Binance USD-M): the exchange's liquidation
+    price per open position, in base currency (internal symbol -> price). Polled by the
+    reconciler with get_account, for the risk gate's liquidation-distance check."""
+
+    async def get_liquidation_prices(self) -> dict[str, Decimal]: ...
+
+
 class AccountSource(Protocol):
     """Optional broker capability (margin/CFD brokers): equity and margin level, polled by the
     reconciler and pushed into the risk gate's effective-leverage check (risk.leverage)."""

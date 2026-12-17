@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from fluyt.feeds.base import Feed, FeedHealth
-from fluyt.feeds.binance import BinanceFeed
+from fluyt.feeds.binance import BinanceFeed, BinanceFuturesFeed
 from fluyt.feeds.book import PriceBook, PriceSink
 from fluyt.feeds.events import EventCallback, FeedEvent, FeedEventKind, safe_emitter
 from fluyt.feeds.fx import FxRates
@@ -25,7 +25,7 @@ from fluyt.oanda import credentials
 if TYPE_CHECKING:
     from fluyt.config import AppConfig
 
-SUPPORTED_VENUES = {"binance", "oanda", "mt5"}
+SUPPORTED_VENUES = {"binance", "binance_futures", "oanda", "mt5"}
 
 
 class FeedManager:
@@ -58,6 +58,11 @@ class FeedManager:
             self.feeds["binance"] = BinanceFeed(
                 self.book.venue_symbols("binance"), app.feeds.binance, app.feeds.silent_after_s,
                 self.book.on_quote, app.feeds.reconnect, on_event, clock, **kw)
+        if "binance_futures" in venues:
+            kw = {"connect": connect} if connect is not None else {}
+            self.feeds["binance_futures"] = BinanceFuturesFeed(
+                self.book.venue_symbols("binance_futures"), app.feeds.binance_futures,
+                app.feeds.silent_after_s, self.book.on_quote, app.feeds.reconnect, on_event, clock, **kw)
         if "oanda" in venues:  # practice unless live; RuntimeError names missing env vars
             creds = credentials(os.environ if env is None else env, live=app.is_live)
             self.feeds["oanda"] = OandaFeed(

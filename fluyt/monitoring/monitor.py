@@ -185,6 +185,13 @@ class Monitor:
         elif event == "position_mismatch":
             n(Alert("position_mismatch", C, "Positions do NOT match broker balances",
                     f"{d.get('mismatches')}. Kill switch tripped. Check the account before resetting."))
+        elif event == "liquidation_risk":
+            n(Alert(f"liquidation_risk:{d.get('symbol')}", C,
+                    f"{d.get('symbol')} is {d.get('distance_pct')}% from liquidation",
+                    f"Mark {d.get('mark')}, liquidation price {d.get('liquidation')} (limit "
+                    f"{d.get('min_pct')}%). New entries there are blocked; exits still pass. "
+                    "Consider reducing: python -m fluyt reduce-only, or close it at the exchange.",
+                    data={"symbol": d.get("symbol")}), cooldown_s=600)
         elif event == "reconciler_error":
             n(Alert("reconciler_error", W, "Order/position reconciler error",
                     str(d.get("error", ""))), cooldown_s=600)
