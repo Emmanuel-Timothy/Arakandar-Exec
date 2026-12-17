@@ -7,13 +7,14 @@ import pytest
 from pydantic import ValidationError
 
 from fluyt.execution.journal import order_from_json, order_to_json
-from fluyt.models import AssetClass, Order, OrderType, Side
+from fluyt.models import AccountState, AssetClass, Order, OrderType, Side
 from fluyt.risk import RiskGate
 from fluyt.risk.gate import Code
 from tests.risk.test_gate import NOW, cfg, fill_for, order
 
-MARGIN = {"max_account_leverage": D("1.5"), "max_symbol_leverage": 2,
-          "min_liquidation_distance_pct": D(25), "max_margin_age_s": 120}
+MARGIN = {"max_symbol_leverage": 2, "min_liquidation_distance_pct": D(25), "max_liquidation_age_s": 120}
+LEVERAGE = {"capital": D(10_000), "max_effective_leverage": D("1.5"), "require_broker_equity": True,
+            "max_account_age_s": 120}
 SYMS = {
     "BTC": {"asset_class": "crypto", "max_position_notional": D(3_000)},  # spot: no shorts
     "BTCP": {"asset_class": "crypto", "leverage": 2, "max_position_notional": D(9_000)},  # perp
@@ -23,7 +24,12 @@ SYMS = {
 
 
 def mcfg(**kw):
-    return cfg(symbols={**SYMS, **kw.pop("symbols", {})}, margin={**MARGIN, **kw.pop("margin", {})}, **kw)
+    return cfg(symbols={**SYMS, **kw.pop("symbols", {})}, margin={**MARGIN, **kw.pop("margin", {})},
+               leverage={**LEVERAGE, **kw.pop("leverage", {})}, max_total_exposure=D(100_000), **kw)
+
+
+def acct(equity: str = "10000", ts: float = NOW) -> AccountState:
+    return AccountState(D(equity), D(50), ts, D(20_000), D(100))
 
 
 def po(sym: str, side: Side, qty: str, reduce_only: bool = False, ts: float = NOW) -> Order:
@@ -42,7 +48,8 @@ def fill(g: RiskGate, o: Order, px: str) -> None:
 @pytest.fixture
 def g() -> RiskGate:
     gate = RiskGate(mcfg())
-    gate.update_margin(D(10_000), {}, NOW)
+    gate.update_account(acct())
+    gate.update_liquidation({}, NOW)
     return gate
 
 
@@ -65,7 +72,7 @@ def test_perp_short_allowed_and_tracked(g):
 
 def test_allow_short_false_overrides_leverage():
     gate = RiskGate(mcfg(symbols={"BTCP": {"asset_class": "crypto", "leverage": 2, "allow_short": False}}))
-    gate.update_margin(D(10_000), {}, NOW)
+    gate.update_account(acct())
     assert gate.check(po("BTCP", Side.SELL, "0.01"), D(100), NOW).code == Code.SHORT_NOT_ALLOWED
 
 
@@ -98,49 +105,35 @@ def test_journal_keeps_reduce_only():
     assert "ro" not in order_to_json(plain) and order_from_json(order_to_json(plain)) == plain
 
 
-# ---- margin ---------------------------------------------------------------------------------
-def test_no_margin_snapshot_blocks_entries_not_exits():
+# ---- margin -----------------------------------------------------------------------------------
+def test_no_broker_equity_blocks_entries_not_exits():
     gate = RiskGate(mcfg())
     d = gate.check(po("BTCP", Side.BUY, "0.01"), D(100_000), NOW)
-    assert d.code == Code.MARGIN_DATA
-    gate.update_margin(D(10_000), {}, NOW)
+    assert d.code == Code.ACCOUNT_DATA
+    gate.update_account(acct())
     fill(gate, po("BTCP", Side.BUY, "0.01"), "100000")
-    gate._margin = None  # e.g. after a restart, before the first snapshot
+    gate._account = None  # e.g. after a restart, before the first snapshot
     assert gate.check(po("BTCP", Side.SELL, "0.01"), D(100_000), NOW)
 
 
-def test_unleveraged_symbols_ignore_margin_data():
-    gate = RiskGate(mcfg())
-    assert gate.check(po("EURUSD", Side.BUY, "1000"), D("1.1"), NOW)
+def test_adding_needs_fresh_liquidation_prices(g):
+    fill(g, po("BTCP", Side.BUY, "0.01"), "100000")  # opening needs none
+    g.update_liquidation({}, NOW - 121)
+    assert g.check(po("BTCP", Side.BUY, "0.02"), D(100_000), NOW).code == Code.LIQUIDATION_DATA
+    g.update_liquidation({"BTCP": D(50_500)}, NOW)
+    assert g.check(po("BTCP", Side.BUY, "0.03"), D(100_000), NOW)
 
 
-def test_stale_margin_snapshot_rejected(g):
-    g.update_margin(D(10_000), {}, NOW - 121)
-    assert g.check(po("BTCP", Side.BUY, "0.01"), D(100_000), NOW).code == Code.MARGIN_DATA
-
-
-def test_non_positive_equity_rejected(g):
-    g.update_margin(D(0), {}, NOW)
-    assert g.check(po("BTCP", Side.BUY, "0.01"), D(100_000), NOW).code == Code.MARGIN_DATA
-
-
-def test_account_leverage_cap_counts_all_perps_and_shorts(g):
+def test_effective_leverage_cap_counts_shorts(g):
     fill(g, po("BTCP", Side.SELL, "0.08"), "100000")  # 8,000 short
-    assert g.account_leverage() == D("0.8")
-    # +7,000 long ETH -> 15,000 gross / 10,000 = 1.5x: exactly at the limit is allowed
-    assert g.check(po("ETHP", Side.BUY, "2"), D(3_500), NOW)
-    d = g.check(po("ETHP", Side.BUY, "0.1"), D(3_500), NOW)  # pending 7,000 counts too
-    assert d.code == Code.LEVERAGE and "1.54x" in d.reason
-
-
-def test_leverage_ignores_unleveraged_positions(g):
-    fill(g, po("EURUSD", Side.BUY, "7000"), "1.1")
-    assert g.check(po("BTCP", Side.BUY, "0.075"), D(100_000), NOW)  # 7,500 perp, 7,700 FX ignored
+    assert g.check(po("ETHP", Side.BUY, "2"), D(3_500), NOW)  # 15,000 / 10,000 = 1.5x
+    d = g.check(po("ETHP", Side.BUY, "0.1"), D(3_500), NOW)
+    assert d.code == Code.EFFECTIVE_LEVERAGE
 
 
 def test_near_liquidation_blocks_adding_but_not_exits(g):
     fill(g, po("BTCP", Side.BUY, "0.02"), "100000")
-    g.update_margin(D(10_000), {"BTCP": D(80_000)}, NOW)
+    g.update_liquidation({"BTCP": D(80_000)}, NOW)
     g.update_price("BTCP", D(100_000), NOW)
     assert g.liquidation_distance_pct("BTCP") == D(20)
     d = g.check(po("BTCP", Side.BUY, "0.001"), D(100_000), NOW)
@@ -150,23 +143,19 @@ def test_near_liquidation_blocks_adding_but_not_exits(g):
 
 def test_liquidation_distance_short_and_beyond(g):
     fill(g, po("BTCP", Side.SELL, "0.02"), "100000")
-    g.update_margin(D(10_000), {"BTCP": D(150_000)}, NOW)
+    g.update_liquidation({"BTCP": D(150_000)}, NOW)
     g.update_price("BTCP", D(100_000), NOW)
     assert g.liquidation_distance_pct("BTCP") == D(50)
     g.update_price("BTCP", D(160_000), NOW)
     assert g.liquidation_distance_pct("BTCP") == D(0)
 
 
-def test_far_from_liquidation_allows_adding(g):
-    fill(g, po("BTCP", Side.BUY, "0.02"), "100000")
-    g.update_margin(D(10_000), {"BTCP": D(50_500)}, NOW)
-    assert g.check(po("BTCP", Side.BUY, "0.01"), D(100_000), NOW)
-
-
 # ---- config ---------------------------------------------------------------------------------
-def test_leverage_needs_margin_section():
+def test_leverage_needs_margin_and_broker_equity():
     with pytest.raises(ValidationError, match="risk.margin"):
         cfg(symbols={"BTCP": {"asset_class": "crypto", "leverage": 2}})
+    with pytest.raises(ValidationError, match="require_broker_equity"):
+        mcfg(leverage={"require_broker_equity": False})
 
 
 def test_leverage_above_symbol_cap_refused():

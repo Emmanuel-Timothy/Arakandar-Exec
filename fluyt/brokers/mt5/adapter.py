@@ -47,7 +47,7 @@ from fluyt.execution.broker import (
     TransientBrokerError,
     call_with_retry,
 )
-from fluyt.models import AssetClass, Fill, Order, OrderType, Side
+from fluyt.models import AccountState, AssetClass, Fill, Order, OrderType, Side
 from fluyt.mt5 import (
     MARGIN_HEDGING,
     NOT_SENT_IPC,
@@ -436,6 +436,27 @@ class Mt5Broker:
                 sign = 1 if int(p.type) == POSITION_TYPE_BUY else -1
                 out[sym] += sign * _d(p.volume) * r.contract_size
             return out
+
+        return await self._run_read(read)
+
+    # ---- AccountSource (risk.leverage, margin alerts) -------------------------------------
+    async def get_account(self) -> AccountState:
+        """Equity, used margin and margin level (account currency = base, checked at start).
+        margin_level is 0 in MT5 when no margin is used: reported as None. The stop-out level is
+        given only when the broker states it in percent (margin_so_mode 0)."""
+        now = self._clock()
+
+        def read(mod: Any) -> AccountState:
+            a = mod.account_info()
+            if a is None:
+                code, msg = last_error(mod)
+                raise TransientBrokerError(f"account_info failed ({code} {msg})")
+            if str(a.currency) != self._base:
+                raise BrokerError(f"MT5 account currency changed to {a.currency!r}")
+            margin = _d(a.margin)
+            level = _d(a.margin_level) if margin > 0 and float(a.margin_level) > 0 else None
+            so = _d(a.margin_so_so) if int(getattr(a, "margin_so_mode", 1)) == 0 else None
+            return AccountState(_d(a.equity), margin, now, level, so)
 
         return await self._run_read(read)
 

@@ -11,11 +11,13 @@ Reconciler.check_positions()   gate positions vs the broker. Spot brokers (Balan
                                (sells would fail or oversell). Margin/CFD brokers with signed net
                                positions (PositionSource, e.g. MT5): two-sided, any difference
                                beyond tolerance either way (longs AND shorts) trips it.
-Reconciler.check_margin()      leveraged brokers (MarginSource): account equity + liquidation
-                               prices into the risk gate (its margin checks reject new entries
-                               without a fresh snapshot); alerts when a position is closer to
-                               liquidation than risk.margin.min_liquidation_distance_pct or account
-                               leverage exceeds the limit. Never places orders.
+Reconciler.check_account()     margin/CFD brokers with get_account (AccountSource): equity and
+                               margin level -> RiskGate.update_account, for the effective-leverage
+                               cap (risk.leverage) and the monitor's margin alerts. Leveraged
+                               brokers with get_liquidation_prices (LiquidationSource, Binance
+                               USD-M): liquidation prices -> RiskGate.update_liquidation, and a
+                               liquidation_risk alert for a position nearer than
+                               risk.margin.min_liquidation_distance_pct. Never places orders.
 Reconciler.run()               all of the above on a timer, off the order path.
 
 Nothing here resets the kill switch. An order the broker still cannot answer for at startup trips
@@ -41,6 +43,7 @@ from fluyt.execution.journal import (
 )
 from fluyt.execution.logsink import LogSink
 from fluyt.execution.protocols import KillSwitch
+from fluyt.models import AccountState
 
 if TYPE_CHECKING:
     from fluyt.execution.executor import OrderExecutor
@@ -69,7 +72,7 @@ class Reconciler:
         self._cfg, self._ex, self._broker, self._gate = cfg, executor, broker, gate
         self._journal, self._kill, self._sink, self._clock = journal, kill_switch, sink, clock
         self._last_pos_check = float("-inf")
-        self._last_margin_check = float("-inf")
+        self._last_acct_check = float("-inf")
 
     # ---- unresolved orders ------------------------------------------------------------------
     async def resolve_open(self, *, startup: bool = False) -> int:
@@ -186,33 +189,40 @@ class Reconciler:
         self._sink.emit("position_check_ok", assets=sorted(syms))
         return True
 
-    # ---- margin (leveraged brokers) ---------------------------------------------------------
-    async def check_margin(self) -> bool | None:
-        """True ok, False a warning was raised, None skipped (broker has no margin data)."""
-        get = getattr(self._broker, "get_margin_state", None)
+    # ---- account equity / margin -----------------------------------------------------------
+    async def check_account(self) -> AccountState | None:
+        """Read equity and margin level and hand them to the gate. None if the broker cannot."""
+        get = getattr(self._broker, "get_account", None)
+        if get is None:
+            return None
+        c = self._cfg
+        acct: AccountState = await call_with_retry(
+            get, timeout=c.broker_timeout_s, retries=c.broker_retries,
+            backoff_base=c.backoff_base_s, backoff_max=c.backoff_max_s, retry_on_timeout=True)
+        self._gate.update_account(acct)
+        await self.check_liquidation()
+        return acct
+
+    async def check_liquidation(self) -> bool | None:
+        """Exchange liquidation prices into the gate; True ok, False alert raised, None skipped."""
+        get = getattr(self._broker, "get_liquidation_prices", None)
         mc = self._gate.cfg.margin
         if get is None or mc is None:
             return None
         c = self._cfg
-        st = await call_with_retry(get, timeout=c.broker_timeout_s, retries=c.broker_retries,
-                                   backoff_base=c.backoff_base_s, backoff_max=c.backoff_max_s,
-                                   retry_on_timeout=True)
-        self._gate.update_margin(st.equity, st.liquidation, st.ts)
+        ts = self._clock()
+        liq: dict[str, Decimal] = await call_with_retry(
+            get, timeout=c.broker_timeout_s, retries=c.broker_retries, backoff_base=c.backoff_base_s,
+            backoff_max=c.backoff_max_s, retry_on_timeout=True)
+        self._gate.update_liquidation(liq, ts)
         ok = True
-        for sym, liq in sorted(st.liquidation.items()):
+        for sym, px in sorted(liq.items()):
             dist = self._gate.liquidation_distance_pct(sym)
             if dist is not None and dist < mc.min_liquidation_distance_pct:
                 ok = False
                 self._sink.emit("liquidation_risk", symbol=sym, distance_pct=f"{dist:.1f}",
-                                liquidation=str(liq), mark=str(self._gate.mark_price(sym)),
+                                liquidation=str(px), mark=str(self._gate.mark_price(sym)),
                                 min_pct=str(mc.min_liquidation_distance_pct))
-        lev = self._gate.account_leverage()
-        if lev is not None and lev > mc.max_account_leverage:
-            ok = False
-            self._sink.emit("leverage_high", leverage=f"{lev:.2f}", limit=str(mc.max_account_leverage),
-                            equity=str(st.equity))
-        self._sink.emit("margin_check", equity=str(st.equity), ok=ok,
-                        leverage=None if lev is None else f"{lev:.3f}")
         return ok
 
     # ---- background loop --------------------------------------------------------------------
@@ -229,9 +239,9 @@ class Reconciler:
             if now - self._last_pos_check >= self._cfg.position_check_s:
                 if await self.check_positions() is not None:
                     self._last_pos_check = now
-            if now - self._last_margin_check >= self._cfg.margin_check_s:
-                self._last_margin_check = now
-                await self.check_margin()
+            if now - self._last_acct_check >= self._cfg.account_check_s:
+                self._last_acct_check = now  # a failure retries next period, not every tick
+                await self.check_account()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - never die; the monitor alerts on this

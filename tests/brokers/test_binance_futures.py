@@ -114,7 +114,8 @@ class FakeFutures:
                                     "liquidationPrice": self.liq.get(s, "0")}
                                    for s, q in self.pos.items() if q])
         if path == "/fapi/v3/account":
-            return self.json(200, {"totalMarginBalance": self.equity, "totalWalletBalance": self.equity})
+            return self.json(200, {"totalMarginBalance": self.equity, "totalWalletBalance": self.equity,
+                                   "totalMaintMargin": "10"})
         if path == "/fapi/v1/order" and m == "POST":
             return self.new_order(p)
         if path == "/fapi/v1/order" and m == "GET":
@@ -194,7 +195,7 @@ RISK = {
     "max_position_notional_per_class": {c.value: 1000 for c in AssetClass},
     "max_total_exposure": 1000, "max_order_notional": 100, "max_daily_loss": 50,
     "symbols": {"BTCUSD": {"asset_class": "crypto", "leverage": 2}},
-    "margin": {},
+    "margin": {}, "leverage": {"capital": 1000, "require_broker_equity": True},
 }
 
 
@@ -479,22 +480,23 @@ def test_cancel_all_per_symbol() -> None:
 
 
 # ---- margin state --------------------------------------------------------------------------
-def test_margin_state_equity_and_liquidation_in_base_currency() -> None:
+def test_account_and_liquidation_in_base_currency() -> None:
     async def go():
         b, fake, clock, *_ = await started()
         fake.pos["BTCUSDT"] = Decimal("-0.02")
         fake.liq["BTCUSDT"] = "150000"
-        st = await b.get_margin_state()
-        assert st.equity == Decimal("10000") * Decimal("0.999")
-        assert st.liquidation == {"BTCUSD": Decimal("150000") * Decimal("0.999")}
-        assert st.ts == clock()
+        a = await b.get_account()
+        assert a.equity == Decimal("10000") * Decimal("0.999") and a.ts == clock()
+        assert a.margin_level_pct == Decimal(100_000) and a.stop_out_level_pct == 100  # 10000 / 10 x 100
+        assert await b.get_liquidation_prices() == {"BTCUSD": Decimal("150000") * Decimal("0.999")}
+        assert b._pos["BTCUSDT"] == Decimal("-0.02")
     run(go())
 
 
-def test_margin_state_without_fx_is_transient() -> None:
+def test_account_without_fx_is_transient() -> None:
     async def go():
         b, fake, clock, rates, _ = await started()
         del rates.r["USDT"]
         with pytest.raises(TransientBrokerError, match="USDT"):
-            await b.get_margin_state()
+            await b.get_account()
     run(go())

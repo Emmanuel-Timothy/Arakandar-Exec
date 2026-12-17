@@ -79,6 +79,19 @@ def test_preflight_requires_kill_file(tmp_path):
         preflight(app, BrokerKind.SIM, confirm_live=False)
 
 
+def test_require_broker_equity_live_needs_account_broker_paper_falls_back(tmp_path):
+    from fluyt.config import LeverageConfig
+    lev = LeverageConfig(capital=10_000, require_broker_equity=True)
+    live = mk_app(tmp_path, mode="live", live_confirmed=True)
+    live = live.model_copy(update={"risk": live.risk.model_copy(update={"leverage": lev})})
+    with pytest.raises(StartupError, match="require_broker_equity"):
+        preflight(live, BrokerKind.BINANCE, confirm_live=True)
+    app = mk_app(tmp_path)
+    app = app.model_copy(update={"risk": app.risk.model_copy(update={"leverage": lev})})
+    rt = mk_rt(tmp_path, app=app)  # paper sim: no equity source, cap uses capital + P&L
+    assert rt.gate.cfg.leverage is not None and not rt.gate.cfg.leverage.require_broker_equity
+
+
 def test_live_needs_binance_and_confirm_flag(tmp_path):
     live = mk_app(tmp_path, mode="live", live_confirmed=True)
     with pytest.raises(StartupError, match="real broker"):

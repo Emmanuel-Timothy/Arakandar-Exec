@@ -43,12 +43,17 @@ risk:
     # Shorts are allowed on leveraged symbols by default (allow_short: false to forbid).
     BTCUSD: {asset_class: crypto, leverage: 2, max_position_notional: 3000}
     ETHUSD: {asset_class: crypto, leverage: 2, max_position_notional: 3000}
-  margin:                       # checks for symbols with leverage (new entries only; exits always pass)
-    max_account_leverage: 1.5   # gross perp notional / futures account equity
+  leverage:                     # account-wide cap (new entries only; exits always pass)
+    capital: 5000               # what the bot may treat as its account (<= the futures wallet)
+    max_effective_leverage: 1.5 # gross notional of all positions + pending / equity
+    require_broker_equity: true # required with exchange leverage: no entries without fresh equity
+    min_margin_level_pct: 1000  # equity / maintenance margin; Binance liquidates at 100%
+    margin_alert_level_pct: 500 # below this: CRITICAL alert
+  margin:                       # exchange-margin checks for symbols with leverage
     max_symbol_leverage: 2      # config refuses any symbol above this
     min_liquidation_distance_pct: 25  # no adding closer than this to liquidation (+ critical alert)
     maintenance_margin_rate: 0.005    # for the config check of the leverage above only
-    max_margin_age_s: 120       # equity/liquidation snapshot older than this -> entries rejected
+    max_liquidation_age_s: 120  # adding to a position needs liquidation prices this fresh
 
 executor:
   queue_maxsize: 1000      # orders waiting beyond this are rejected, never blocked
@@ -70,7 +75,7 @@ executor:
   position_dust_notional: 2    # ...or a shortfall worth less than this. Beyond: kill switch.
                                # Perps: checked BOTH ways (extra or missing long/short -> kill switch);
                                # trade nothing by hand on the bot's symbols in this account.
-  margin_check_s: 30           # refresh equity + liquidation prices for the risk gate
+  account_check_s: 30          # refresh equity, margin level + liquidation prices for the risk gate
 
 base_currency: USD  # every price and notional the risk gate sees is in this currency
 

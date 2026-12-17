@@ -113,7 +113,8 @@ class FakeOanda:
             return step(r) if callable(step) else step
         p = r.url.path
         if p == f"{A}/summary":
-            return self.json(200, {"account": {"currency": self.currency, "id": ACCT}})
+            return self.json(200, {"account": {"currency": self.currency, "id": ACCT, "NAV": "10000.0000",
+                                               "marginUsed": "0.0000"}})
         if p == f"{A}/instruments":
             want = r.url.params["instruments"].split(",")
             return self.json(200, {"instruments": [d for d in DETAILS if d["name"] in want]})
@@ -458,3 +459,31 @@ def test_executor_unresolved_timeout_trips_kill_switch(tmp_path: Path) -> None:
         await b.close()
     run(go())
 
+
+
+# ---- account (risk.leverage) ------------------------------------------------------------------
+def _summary(nav: str, used: str) -> Any:
+    return lambda r: FakeOanda.json(200, {"account": {"currency": "USD", "id": ACCT, "NAV": nav,
+                                                      "marginUsed": used}})
+
+
+def test_get_account_nav_and_margin_level() -> None:
+    async def go() -> None:
+        b, fake, clock, _ = await started()
+        fake.script[("GET", f"{A}/summary")] = [_summary("10150.5", "150.0"), _summary("10000", "0")]
+        a = await b.get_account()
+        assert a.equity == Decimal("10150.5") and a.margin_used == Decimal("150.0")
+        assert a.margin_level_pct == Decimal("10150.5") / Decimal(150) * 100
+        assert a.stop_out_level_pct == 50 and a.ts == clock.t
+        flat = await b.get_account()
+        assert flat.margin_level_pct is None
+    run(go())
+
+
+def test_get_account_missing_fields_is_transient() -> None:
+    async def go() -> None:
+        b, fake, _, _ = await started()
+        fake.script[("GET", f"{A}/summary")] = [lambda r: FakeOanda.json(200, {"account": {"currency": "USD"}})]
+        with pytest.raises(TransientBrokerError):
+            await b.get_account()
+    run(go())

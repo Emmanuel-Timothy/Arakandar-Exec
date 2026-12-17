@@ -4,11 +4,10 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol, TypeVar
 
-from fluyt.models import Fill, Order
+from fluyt.models import AccountState, Fill, Order
 
 T = TypeVar("T")
 
@@ -61,21 +60,19 @@ class PositionSource(Protocol):
     async def get_positions(self) -> dict[str, Decimal]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class MarginState:
-    """Margin account snapshot, all in account base currency. liquidation: internal symbol ->
-    liquidation price, only for open positions the broker reports one for."""
+class LiquidationSource(Protocol):
+    """Optional capability of leveraged brokers (e.g. Binance USD-M): the exchange's liquidation
+    price per open position, in base currency (internal symbol -> price). Polled by the
+    reconciler with get_account, for the risk gate's liquidation-distance check."""
 
-    equity: Decimal
-    ts: float
-    liquidation: dict[str, Decimal] = field(default_factory=dict)
+    async def get_liquidation_prices(self) -> dict[str, Decimal]: ...
 
 
-class MarginSource(Protocol):
-    """Optional capability of leveraged brokers (e.g. Binance USD-M futures): account equity and
-    liquidation prices, fed to the risk gate's margin checks by the reconciler."""
+class AccountSource(Protocol):
+    """Optional broker capability (margin/CFD brokers): equity and margin level, polled by the
+    reconciler and pushed into the risk gate's effective-leverage check (risk.leverage)."""
 
-    async def get_margin_state(self) -> MarginState: ...
+    async def get_account(self) -> AccountState: ...
 
 
 async def call_with_retry(

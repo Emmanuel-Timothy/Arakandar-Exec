@@ -86,3 +86,15 @@ class RiskDecision:
 
     def __bool__(self) -> bool:
         return self.approved
+
+
+@dataclass(frozen=True, slots=True)
+class AccountState:
+    """Broker account snapshot in account (= base) currency, read off the order path."""
+
+    equity: Decimal  # balance + unrealized P&L (MT5 equity, OANDA NAV)
+    margin_used: Decimal  # 0 when flat
+    ts: float
+    # equity / margin_used x 100; None when no margin is used (flat) or the broker does not say.
+    margin_level_pct: Decimal | None = None
+    stop_out_level_pct: Decimal | None = None  # broker closes positions at this margin level

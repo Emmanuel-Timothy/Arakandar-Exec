@@ -45,16 +45,41 @@ class SymbolLimit(_Strict):
 
 
 class MarginConfig(_Strict):
-    """Margin limits for symbols with `leverage` (risk gate; equity + liquidation prices come from
-    the broker via the reconciler every executor.margin_check_s)."""
+    """Exchange-margin limits for symbols with `leverage` (perps). The account-wide cap is
+    risk.leverage (effective leverage vs equity), which these symbols require; liquidation prices
+    come from the broker via the reconciler every executor.account_check_s."""
 
-    max_account_leverage: Decimal = Field(default=Decimal("1.5"), gt=0)  # gross notional / equity
     max_symbol_leverage: int = Field(default=2, ge=1, le=10)  # highest per-symbol leverage allowed
     # No adding to a position closer than this to its liquidation price (and a critical alert).
     min_liquidation_distance_pct: Decimal = Field(default=Decimal(25), gt=0, lt=100)
     # Config check only: estimated liquidation distance at a fresh entry = 1/leverage - this.
     maintenance_margin_rate: Decimal = Field(default=Decimal("0.005"), ge=0, lt=1)
-    max_margin_age_s: float = Field(default=120.0, gt=0)  # older snapshot -> new entries rejected
+    # Adding to an open leveraged position needs liquidation prices no older than this.
+    max_liquidation_age_s: float = Field(default=120.0, gt=0)
+
+
+class LeverageConfig(_Strict):
+    """Effective-leverage cap, independent of what the broker allows (a 100x account is fine; 100x
+    of real exposure is not). effective leverage = gross notional of ALL open positions and pending
+    orders / equity. Non-reducing orders that would push it above max_effective_leverage are
+    rejected; exits always pass.
+
+    equity = capital + P&L since the gate's state began (realized + unrealized), or the broker's
+    reported equity when that is lower and fresh (Reconciler.check_account -> RiskGate.update_account).
+    `capital` is the money the bot may treat as its account: set it to what you deposited (or less).
+    A bigger broker balance never raises the cap above capital-based sizing."""
+
+    capital: Decimal = _Pos
+    max_effective_leverage: Decimal = Field(default=Decimal("1.5"), gt=0, le=5)
+    # Broker equity / margin snapshot older than this is ignored (or blocks entries, see below).
+    max_account_age_s: float = Field(default=120.0, gt=0)
+    # Live on a margin broker: no new entries without a fresh broker equity snapshot.
+    require_broker_equity: bool = False
+    # Broker margin level (equity / used margin, %). Below min_margin_level_pct new entries are
+    # rejected; below margin_alert_level_pct the monitor sends a CRITICAL alert. Brokers usually
+    # stop out at 20-50%. At 1.5x effective on a 100x account the level is ~6,700%.
+    min_margin_level_pct: Decimal = Field(default=Decimal(1000), gt=0)
+    margin_alert_level_pct: Decimal = Field(default=Decimal(500), gt=0)
 
 
 class RiskConfig(_Strict):
@@ -100,6 +125,7 @@ class RiskConfig(_Strict):
     day_rollover_utc: str = "00:00"  # daily loss limit resets here (HH:MM, UTC)
     symbols: dict[str, SymbolLimit] = {}  # only listed symbols may trade
     margin: MarginConfig | None = None  # required when any symbol sets `leverage`
+    leverage: LeverageConfig | None = None  # effective-leverage cap vs equity (None: off)
 
     @model_validator(mode="after")
     def _complete(self) -> "RiskConfig":
@@ -130,6 +156,9 @@ class RiskConfig(_Strict):
             m = self.margin
             if m is None:
                 raise ValueError(f"symbols.{name}: leverage needs a risk.margin section")
+            if self.leverage is None or not self.leverage.require_broker_equity:
+                raise ValueError(f"symbols.{name}: leverage needs risk.leverage with "
+                                 "require_broker_equity: true (no entries without fresh exchange equity)")
             if s.leverage > m.max_symbol_leverage:
                 raise ValueError(f"symbols.{name}: leverage {s.leverage} > margin.max_symbol_leverage "
                                  f"{m.max_symbol_leverage}")

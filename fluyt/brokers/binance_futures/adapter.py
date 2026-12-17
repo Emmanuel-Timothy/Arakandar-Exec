@@ -1,5 +1,6 @@
 """Binance USD-M perpetual futures adapter (REST, HMAC-SHA256). ORDER PATH: only the OrderExecutor
-calls submit_order / cancel_all; the reconciler calls get_order, get_positions, get_margin_state.
+calls submit_order / cancel_all; the reconciler calls get_order, get_positions,
+get_account and get_liquidation_prices.
 
 Shares signing, clock sync, rate-limit budget, error classification and the get_order reconcile
 loop with the spot adapter (fluyt.brokers.binance.adapter.BinanceRestBase). Same executor contract:
@@ -46,8 +47,8 @@ from fluyt.brokers.binance.adapter import (
     _round,
 )
 from fluyt.brokers.binance_futures.config import BinanceFuturesConfig
-from fluyt.execution.broker import BrokerError, MarginState, TransientBrokerError, call_with_retry
-from fluyt.models import AssetClass, Fill, Order, OrderType, Side
+from fluyt.execution.broker import BrokerError, TransientBrokerError, call_with_retry
+from fluyt.models import AccountState, AssetClass, Fill, Order, OrderType, Side
 
 if TYPE_CHECKING:
     from fluyt.config import AppConfig
@@ -224,7 +225,7 @@ class BinanceFuturesBroker(BinanceRestBase):
         if errors:
             raise TransientBrokerError(f"cancel_all failed for {len(errors)} symbol(s): {errors[0]}")
 
-    # ---- positions and margin (PositionSource / MarginSource) --------------------------
+    # ---- positions and margin (PositionSource / AccountSource / LiquidationSource) --------------------------
     def position_symbols(self) -> list[str]:
         return sorted(self._inst)
 
@@ -233,33 +234,43 @@ class BinanceFuturesBroker(BinanceRestBase):
         rows = await self._position_rows()
         return {self._sym_of[vs]: q for vs, q in self._refresh(rows).items()}
 
-    async def get_margin_state(self) -> MarginState:
-        """Account equity (totalMarginBalance, margin currency -> base) and each open position's
-        liquidation price (-> base). No FX rate -> TransientBrokerError (risk gate keeps blocking
-        entries on old/no margin data)."""
-        rows = await self._position_rows()
-        self._refresh(rows)
+    async def get_account(self) -> AccountState:
+        """Futures wallet equity (totalMarginBalance), maintenance margin and margin level, in base
+        currency, for the risk gate's effective-leverage cap (risk.leverage). Margin level =
+        equity / maintenance margin: Binance liquidates at 100%. (Isolated positions can also
+        liquidate one by one earlier; get_liquidation_prices covers that.)"""
         acct = await self._read("GET", "/fapi/v3/account", None, signed=True, weight=5)
         if not isinstance(acct, dict) or "totalMarginBalance" not in acct:
             raise TransientBrokerError("account response without totalMarginBalance")
         try:
             eq_q = self._dec(acct["totalMarginBalance"])
-            liq_q = {self._sym_of[str(p["symbol"])]: self._dec(p.get("liquidationPrice", "0"))
-                     for p in rows if self._dec(p.get("positionAmt", "0")) != 0}
-        except (KeyError, TypeError, BinanceUnknownStatus) as e:
-            raise TransientBrokerError(f"unparseable margin data: {e!r}") from None
-        equity = self._to_base(self._margin_ccy, eq_q)
-        if equity is None:
+            mm_q = self._dec(acct.get("totalMaintMargin", "0"))
+        except BinanceUnknownStatus as e:
+            raise TransientBrokerError(f"unparseable account: {e}") from None
+        equity, mm = self._to_base(self._margin_ccy, eq_q), self._to_base(self._margin_ccy, mm_q)
+        if equity is None or mm is None:
             raise TransientBrokerError(f"no {self._margin_ccy}->base rate for account equity")
-        liq: dict[str, Decimal] = {}
-        for sym, px in liq_q.items():
-            if px <= 0:
-                continue
-            b = self._to_base(self._margin_ccy, px)
-            if b is None:
-                raise TransientBrokerError(f"no {self._margin_ccy}->base rate for liquidation price")
-            liq[sym] = b
-        return MarginState(equity=equity, ts=self._clock(), liquidation=liq)
+        level = equity / mm * 100 if mm > 0 else None
+        return AccountState(equity, mm, self._clock(), level, Decimal(100))
+
+    async def get_liquidation_prices(self) -> dict[str, Decimal]:
+        """Exchange liquidation price (base currency) per open position. Also refreshes the
+        reduceOnly position view. No FX rate -> TransientBrokerError."""
+        rows = await self._position_rows()
+        self._refresh(rows)
+        out: dict[str, Decimal] = {}
+        try:
+            for p in rows:
+                px = self._dec(p.get("liquidationPrice", "0"))
+                if self._dec(p.get("positionAmt", "0")) == 0 or px <= 0:
+                    continue
+                b = self._to_base(self._margin_ccy, px)
+                if b is None:
+                    raise TransientBrokerError(f"no {self._margin_ccy}->base rate for liquidation price")
+                out[self._sym_of[str(p["symbol"])]] = b
+        except (KeyError, TypeError, BinanceUnknownStatus) as e:
+            raise TransientBrokerError(f"unparseable positions: {e!r}") from None
+        return out
 
     async def _position_rows(self) -> list[dict[str, Any]]:
         data = await self._read("GET", "/fapi/v3/positionRisk", None, signed=True, weight=5)

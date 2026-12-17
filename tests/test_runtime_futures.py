@@ -63,7 +63,7 @@ def test_short_and_buy_back_end_to_end(tmp_path):
     async def go():
         await rt.start()
         try:
-            assert rt.gate.margin_equity == Decimal(10_000)  # startup margin snapshot (USDT ~ USD)
+            assert rt.gate._account is not None and rt.gate._account.equity == Decimal(10_000)
             assert await rt.wait_for_price("BTCUSD", 5)
             return await place_test_order(rt.app, rt.executor, rt.feeds.book,
                                           ManualOrderSpec("BTCUSD", Side.SELL, Decimal("0.002")),

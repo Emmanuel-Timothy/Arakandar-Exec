@@ -198,3 +198,97 @@ async def test_backtest_gate_rejects_beyond_limits() -> None:
     res = await run_backtest(app, f, data)
     assert res.fills == [] and res.metrics.rejected > 0
     assert all(k.startswith("risk:") for k in res.metrics.rejects_by_reason)
+
+
+# ---- risk-per-trade sizing with a protective trailing stop -----------------------------------
+@pytest.mark.parametrize("kw", [{"risk_per_trade": 0}, {"risk_per_trade": 0.06}, {"stop_vol_mult": 0},
+                                {"reentry_bars": -1}])
+def test_risk_params_validated(kw: dict) -> None:
+    with pytest.raises(ValueError):
+        TrendVolTarget(**kw)
+
+
+def _risk(**kw) -> TrendVolTarget:
+    base = dict(symbols=["EURUSD"], capital="100000", lookbacks=(2, 4), vol_window=4, bars_per_year=260,
+                rebalance_buffer=0.0, risk_per_trade=0.005, stop_vol_mult=3.0, reentry_bars=3)
+    return TrendVolTarget(**{**base, **kw})
+
+
+def _bar(i: int, close: str, low: str | None = None, high: str | None = None) -> Bar:
+    c = D(close)
+    return Bar("EURUSD", T0 + (i - 1) * DAY, T0 + i * DAY, c, D(high or close), D(low or close), c)
+
+
+def test_risk_sizing_loses_risk_per_trade_at_the_stop() -> None:
+    s = _risk()
+    closes = zigzag(5)
+    out = feed(s, "EURUSD", closes)
+    [o] = out[4]
+    vol = realized_vol(ds(closes[:5]), 4, 260)
+    stop_pct = 3.0 * vol / math.sqrt(260)
+    px = float(closes[4])
+    assert abs(float(o.qty) - 100000 * 0.005 / stop_pct / px) <= 1
+    d, level = s.stops["EURUSD"]
+    assert d == 1
+    loss_at_stop = float(o.qty) * (px - float(level))
+    assert loss_at_stop == pytest.approx(500, rel=0.01)  # 0.5% of capital
+
+
+def test_stop_hit_exits_trails_and_blocks_reentry_until_flip_or_timeout() -> None:
+    s = _risk()
+    closes = zigzag(5)
+    for b in bars("EURUSD", closes, step=DAY):
+        s.on_bar(b, PortfolioView(b.end_ts))
+    _, level0 = s.stops["EURUSD"]
+    pos = D(10000)
+    # price rises: the stop trails up, never down
+    up = f"{float(closes[-1]) * 1.02:.6f}"
+    s.on_bar(_bar(6, up), PortfolioView(0, {"EURUSD": pos}))
+    _, level1 = s.stops["EURUSD"]
+    assert level1 > level0
+    s.on_bar(_bar(7, f"{float(up) * 1.005:.6f}"), PortfolioView(0, {"EURUSD": pos}))
+    lv = s.stops["EURUSD"][1]
+    # a bar whose LOW touches the stop (close above it) -> sell everything
+    c8 = f"{float(up) * 1.003:.6f}"
+    [o] = s.on_bar(_bar(8, c8, low=str(lv - D("0.0001"))), PortfolioView(0, {"EURUSD": pos}))
+    assert (o.side, o.qty) == (Side.SELL, pos) and "EURUSD" not in s.stops
+    # still long signal, flat: no re-entry for reentry_bars (3) bars
+    c = float(c8)
+    for i in (9, 10):
+        c *= 1.004
+        assert s.on_bar(_bar(i, f"{c:.6f}"), PortfolioView(0)) == []
+    c *= 1.004
+    [o2] = s.on_bar(_bar(11, f"{c:.6f}"), PortfolioView(0))
+    assert o2.side is Side.BUY and s.stops["EURUSD"][0] == 1
+
+
+def test_failed_stop_exit_is_retried() -> None:
+    s = _risk()
+    for b in bars("EURUSD", zigzag(5), step=DAY):
+        s.on_bar(b, PortfolioView(b.end_ts))
+    lv = s.stops["EURUSD"][1]
+    pos = D(5000)
+    [o] = s.on_bar(_bar(6, str(lv - D("0.001"))), PortfolioView(0, {"EURUSD": pos}))
+    assert o.side is Side.SELL
+    nxt = s.on_bar(_bar(7, "103"), PortfolioView(0, {"EURUSD": pos}))  # exit rejected; still long signal
+    assert [(x.side, x.qty) for x in nxt] == [(Side.SELL, pos)]
+
+
+def test_short_stop_uses_bar_high() -> None:
+    s = _risk()
+    closes = zigzag(5, up=0.99, down=1.004)
+    for b in bars("EURUSD", closes, step=DAY):
+        s.on_bar(b, PortfolioView(b.end_ts))
+    d, lv = s.stops["EURUSD"]
+    assert d == -1 and lv > D(closes[-1])
+    c = f"{float(closes[-1]) * 0.999:.6f}"
+    [o] = s.on_bar(_bar(6, c, high=str(lv)), PortfolioView(0, {"EURUSD": D(-3000)}))
+    assert (o.side, o.qty) == (Side.BUY, D(3000))
+
+
+def test_risk_mode_picklable() -> None:
+    s = _risk()
+    for b in bars("EURUSD", zigzag(5), step=DAY):
+        s.on_bar(b, PortfolioView(b.end_ts))
+    s2 = pickle.loads(pickle.dumps(s))
+    assert s2.stops == s.stops

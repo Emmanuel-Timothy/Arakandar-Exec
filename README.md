@@ -112,6 +112,21 @@ Cooldowns and the streak are computed from fill timestamps, so restarts rebuild 
 journal; recent order times come back from its intent records, so a crash-and-restart loop cannot
 reset the rate limits.
 
+### Effective-leverage cap (`risk.leverage`) - safe on a 100x broker account
+The broker's maximum leverage (e.g. 100x) is what it *allows*; this caps what the bot *uses*.
+- A non-reducing order is rejected when gross notional of all positions + pending orders + the
+  order / equity > `max_effective_leverage` (default 1.5, hard max 5). Exits always pass.
+- Equity = `capital` + realized P&L since the state began (persisted) + unrealized, or the broker's
+  equity when lower and fresh. MT5 and OANDA report equity + margin level (`get_account`, read by
+  the reconciler every `executor.account_check_s`, 30s). `require_broker_equity: true` (live on a
+  margin broker): no new entries without a fresh reading; paper `--broker sim` ignores it.
+- Broker margin level below `min_margin_level_pct` (1000): no new entries; below
+  `margin_alert_level_pct` (500): CRITICAL alert. Also alerts: leverage above the cap (after losses),
+  no fresh broker equity. At 1.5x on a 100x account the margin level is ~6,700%.
+- Strategy side: `TrendVolTarget(risk_per_trade=0.005, stop_vol_mult=3.0, reentry_bars=20)` sizes
+  each trade so its trailing stop loses ~0.5% of capital. Backtests vs 100x / 11x:
+  `research/leverage/safe_leverage_report.py` (report next to it).
+
 ### News blackouts (`fluyt/news`)
 
 Fluyt does not trade the news. It steps aside from it: around scheduled high-impact releases

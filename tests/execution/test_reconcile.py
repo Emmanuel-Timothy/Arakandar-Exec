@@ -9,7 +9,7 @@ from fluyt.execution import ExecutorConfig, LogSink, OrderExecutor
 from fluyt.execution.broker import BrokerOrderNotFound
 from fluyt.execution.journal import OrderJournal
 from fluyt.execution.reconcile import Reconciler, restore_gate
-from fluyt.models import AssetClass, Position, Side
+from fluyt.models import Position, Side
 from fluyt.risk import KillSwitch, RiskGate
 from tests.execution.conftest import Clock, Prices, ScriptBroker
 from tests.risk.test_gate import cfg, fill_for, order
@@ -261,52 +261,65 @@ def test_net_positions_skipped_while_order_runs(tmp_path):
     assert run(e.rec.check_positions()) is None and not e.kill.is_tripped
 
 
-# ---- margin snapshots (leveraged brokers, e.g. Binance USD-M) ---------------------------------
-class MarginBroker(NetBroker):
-    def __init__(self, equity: str, liq: dict[str, str]) -> None:
-        super().__init__({}, symbols=set())
-        self.equity, self.liq, self.calls = D(equity), {k: D(v) for k, v in liq.items()}, 0
+# ---- account equity / margin -----------------------------------------------------------------
+class AccountBroker(ScriptBroker):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
 
-    async def get_margin_state(self):
-        from fluyt.execution.broker import MarginState
+    async def get_account(self):
+        from fluyt.models import AccountState
         self.calls += 1
-        return MarginState(self.equity, 1_000_000.0, dict(self.liq))
+        return AccountState(D(9000), D(150), 1_000_000.0, D(6000), D(50))
 
 
-def _margin_env(tmp_path, broker: MarginBroker) -> Env:
-    from tests.risk.test_margin import mcfg
-    e = Env(tmp_path, broker=broker)
+def test_check_account_pushes_snapshot_into_gate(tmp_path):
+    e = Env(tmp_path, broker=AccountBroker())
+    e.rec._broker = e.broker
+    a = run(e.rec.check_account())
+    assert a is not None and a.margin_level_pct == D(6000)
+    assert e.gate._account is a
+
+
+def test_check_account_skipped_without_capability(tmp_path):
+    e = Env(tmp_path, broker=ScriptBroker())
+    e.rec._broker = e.broker
+    assert run(e.rec.check_account()) is None
+
+
+def test_tick_checks_account_every_period(tmp_path):
+    b = AccountBroker()
+    e = Env(tmp_path, broker=b, account_check_s=30.0)
+    e.rec._broker = b
+    run(e.rec.tick())
+    e.clock.t += 10
+    run(e.rec.tick())
+    assert b.calls == 1
+    e.clock.t += 25
+    run(e.rec.tick())
+    assert b.calls == 2
+
+
+class LiqBroker(AccountBroker):
+    def __init__(self, liq: dict[str, str]) -> None:
+        super().__init__()
+        self.liq = {k: D(v) for k, v in liq.items()}
+
+    async def get_liquidation_prices(self):
+        return dict(self.liq)
+
+
+def test_check_account_also_reads_liquidation_and_warns(tmp_path):
+    from tests.risk.test_margin import mcfg, po
+    b = LiqBroker({"BTCP": "85000"})
+    e = Env(tmp_path, broker=b)
+    e.rec._broker = b
     e.gate = e.rec._gate = RiskGate(mcfg(), e.kill)
-    return e
-
-
-def test_check_margin_feeds_gate_and_warns_near_liquidation(tmp_path):
-    from tests.risk.test_margin import po
-    e = _margin_env(tmp_path, MarginBroker("10000", {"BTCP": "85000"}))
-    e.gate.update_margin(D(10_000), {}, 1_000_000.0)
+    run(e.rec.check_account())
     o = po("BTCP", Side.BUY, "0.05")
     assert e.gate.check(o, D(100_000), 1_000_000.0)
     e.gate.on_fill(fill_for(o, "100000"))
-    assert run(e.rec.check_margin()) is False
-    assert e.gate.liquidation_distance_pct("BTCP") == D(15)
-    assert not e.kill.is_tripped  # warns and blocks adding; never trades or kills by itself
+    assert run(e.rec.check_liquidation()) is False
+    assert e.gate.liquidation_distance_pct("BTCP") == D(15) and not e.kill.is_tripped
     assert e.gate.check(po("BTCP", Side.BUY, "0.001"), D(100_000), 1_000_000.0).code == "liquidation_distance"
-
-
-def test_check_margin_flags_high_leverage_and_skips_without_capability(tmp_path):
-    e = _margin_env(tmp_path, MarginBroker("1000", {}))
-    e.gate.positions["BTCP"] = Position("BTCP", AssetClass.CRYPTO, D("0.02"), D(100_000))
-    assert run(e.rec.check_margin()) is False and e.gate.account_leverage() == D(2)
-    assert run(Env(tmp_path).rec.check_margin()) is None  # spot broker: no margin data
-
-
-def test_tick_refreshes_margin_on_its_own_interval(tmp_path):
-    b = MarginBroker("10000", {})
-    e = _margin_env(tmp_path, b)
-    e.rec._cfg = e.cfg.model_copy(update={"margin_check_s": 30.0})
-    run(e.rec.tick())
-    run(e.rec.tick())
-    assert b.calls == 1
-    e.clock.t += 31
-    run(e.rec.tick())
-    assert b.calls == 2 and e.gate.margin_equity == D(10_000)
+    assert run(Env(tmp_path).rec.check_liquidation()) is None  # no capability
