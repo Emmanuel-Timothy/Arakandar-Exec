@@ -104,6 +104,7 @@ class BacktestResult:
     halted: str | None = None  # kill switch / strategy failure that ended the run early
     daily_loss_halts: int = 0
     events: dict[str, int] = field(default_factory=dict)
+    funding_paid: Decimal = Decimal(0)  # backtest.funding_bps_per_8h, already inside equity
 
 
 def _day(end_ts: float) -> int:
@@ -167,6 +168,7 @@ async def run_backtest(app: AppConfig, strategy: StrategyFactory, bars: Mapping[
     halts = 0
     day: int | None = None
     n_fills_seen = 0
+    last_ts: float | None = None
 
     run_task = asyncio.create_task(executor.run(), name="bt-executor")
 
@@ -187,6 +189,9 @@ async def run_backtest(app: AppConfig, strategy: StrategyFactory, bars: Mapping[
         for ts, group_it in groupby(stream, key=lambda b: b.end_ts):
             group = list(group_it)
             clock.t = ts
+            if last_ts is not None:
+                broker.accrue_funding(marks, ts - last_ts)  # positions held since the last step
+            last_ts = ts
             d = _day(ts)
             if day is not None and d != day:
                 daily.append(float(broker.equity(marks)))
@@ -239,7 +244,7 @@ async def run_backtest(app: AppConfig, strategy: StrategyFactory, bars: Mapping[
         rejects=rejects, fees=broker.fees_paid, turnover=broker.turnover, trade_pnls=broker.trade_pnls,
         annualization_days=cfg.annualization_days)
     return BacktestResult(metrics, equity_ts, equity, list(broker.fills), reports, halted, halts,
-                          dict(sink.counts))
+                          dict(sink.counts), broker.funding_paid)
 
 
 def run_backtest_sync(app: AppConfig, strategy: StrategyFactory, bars: Mapping[str, list[Bar]],

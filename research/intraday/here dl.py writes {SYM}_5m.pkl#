@@ -1,0 +1,2 @@
+import os
+D = os.environ.get("INTRADAY_DATA", "data/intraday/")  

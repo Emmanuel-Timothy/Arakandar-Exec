@@ -96,3 +96,12 @@ async def test_limit_orders_ioc() -> None:
     assert (await b.submit_order(order("b", Side.BUY, "1", limit="101"))).price == D("100.1")
     with pytest.raises(BrokerError, match="not marketable"):
         await b.submit_order(order("c", Side.SELL, "1", limit="100"))  # 99.9 < 100
+
+
+async def test_funding_accrues_on_open_positions_both_sides() -> None:
+    b, _ = broker(funding_bps_per_8h=10, enforce_cash=False, allow_short=True, fee_bps=0, slippage_bps=0)
+    b.accrue_funding({"BTCUSD": D(100)}, 28800)
+    assert b.funding_paid == 0  # flat: nothing
+    await b.submit_order(order("s", Side.SELL, "2"))  # short 2 at the next bar open, 100
+    b.accrue_funding({"BTCUSD": D(100)}, 28800)  # 200 notional x 0.1% for 8h
+    assert b.funding_paid == D("0.2") and b.cash == D(1000) + D(200) - D("0.2")

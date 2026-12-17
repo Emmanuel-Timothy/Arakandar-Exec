@@ -1,0 +1,79 @@
+# BACKTEST-ONLY config: hourly breakout (HourlyBreakout) on Binance USD-M futures-like costs, 15m bars.
+#   python -m fluyt.backtest --config config/fluyt.crypto-intraday-backtest.yaml download \
+#       --symbols BTCUSD,ETHUSD,SOLUSD,BNBUSD,XRPUSD --interval 15m --start 2019-12-01 --end 2026-12-11
+#   python -m fluyt.backtest --config config/fluyt.crypto-intraday-backtest.yaml run --strategy hourly_breakout \
+#       --start 2020-01-01 --end 2026-12-11 --out results/hourly_breakout
+# Research and parameter choice: research/intraday/ (picked on 2020-22, tested on 2023-26).
+# Spot klines stand in for perpetual futures prices (basis ignored). Shorts and leverage need a
+# futures account: SimBroker allow_short + enforce_cash off model margin, not real margin rules.
+# DO NOT enable hourly_breakout live on the Binance SPOT adapter with allow_short: true: spot cannot
+# short. Live needs the USD-M futures adapter (not built yet) and warmup_bars: 1000 (200 hours of 15m).
+mode: paper
+live_confirmed: false
+
+risk:
+  # USD. Strategy capital 10k: each trade <= 1x capital, all open trades <= 1.5x.
+  max_position_notional_per_asset: {stock: 1, fx: 1, crypto: 10000, commodity: 1}
+  max_position_notional_per_class: {stock: 1, fx: 1, crypto: 15000, commodity: 1}
+  max_total_exposure: 15000
+  max_order_notional: 10000
+  max_daily_loss: 1500
+  flatten_on_daily_loss: true
+  max_orders_per_minute: 60
+  symbols:
+    BTCUSD: {asset_class: crypto}
+    ETHUSD: {asset_class: crypto}
+    SOLUSD: {asset_class: crypto}
+    BNBUSD: {asset_class: crypto}
+    XRPUSD: {asset_class: crypto}
+
+base_currency: USD
+instruments:
+  BTCUSD: {venue: binance, venue_symbol: BTCUSDT, base_asset: BTC, quote_ccy: USDT}
+  ETHUSD: {venue: binance, venue_symbol: ETHUSDT, base_asset: ETH, quote_ccy: USDT}
+  SOLUSD: {venue: binance, venue_symbol: SOLUSDT, base_asset: SOL, quote_ccy: USDT}
+  BNBUSD: {venue: binance, venue_symbol: BNBUSDT, base_asset: BNB, quote_ccy: USDT}
+  XRPUSD: {venue: binance, venue_symbol: XRPUSDT, base_asset: XRP, quote_ccy: USDT}
+
+feeds:
+  fx:
+    USDT: {fixed_rate: 1}
+
+backtest:
+  initial_cash: 10000
+  fee_bps: 5                      # Binance USD-M futures taker 0.05%
+  slippage_bps: 3                 # adverse, next 15m bar open (2bp BTC/ETH, 4bp others in research)
+  funding_bps_per_8h: 1           # 0.01% per 8h on every open position, long or short (conservative)
+  latency_s: 0.25
+  max_fill_wait_s: 1800
+  max_volume_participation: 0.01
+  allow_short: true               # futures
+  enforce_cash: false             # margin account: notional may exceed cash (strategy caps 1.5x)
+  fx_rates: {USDT: 1}
+  annualization_days: 365
+  data_dir: data/klines
+  binance_data_url: https://data-api.binance.vision
+  http_timeout_s: 10
+  http_retries: 5
+
+strategies:
+  hourly_breakout:
+    spec: fluyt.strategies:HourlyBreakout
+    params:
+      symbols: [BTCUSD, ETHUSD, SOLUSD, BNBUSD, XRPUSD]
+      capital: "10000"            # fixed sizing capital, USD (no compounding)
+      risk_per_trade: 0.0025      # a stop-out loses ~0.25% of capital (before fees/slippage/gaps)
+      max_notional_per_trade: 1.0
+      max_total_notional: 1.5
+      channel_hours: 96
+      stop_atr: 3.0
+      atr_hours: 14
+      ema_hours: 200
+      max_hold_hours: 384
+      allow_short: true
+      lot: {BTCUSD: "0.001", ETHUSD: "0.001", SOLUSD: "0.01", BNBUSD: "0.01", XRPUSD: "0.1"}  # USD-M futures steps
+      min_notional: "20"          # futures minimum notional is 5-100 USDT by symbol
+      strategy_id: hbo
+    enabled: false
+    interval: 15m
+    host_mode: inline
