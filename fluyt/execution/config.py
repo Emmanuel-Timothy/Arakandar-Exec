@@ -33,4 +33,6 @@ class ExecutorConfig(BaseModel):
     position_tolerance_pct: Decimal = Field(default=Decimal("1"), ge=0, lt=100)
     # ...or a shortfall worth less than this (base ccy): rounding dust left after sells.
     position_dust_notional: Decimal = Field(default=Decimal("2"), ge=0)
+    # Broker account equity / margin level -> risk gate (risk.leverage), for brokers with get_account.
+    account_check_s: float = Field(default=30.0, gt=0)
     log_queue_maxsize: int = Field(default=10_000, gt=0)

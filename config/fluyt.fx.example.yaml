@@ -31,6 +31,17 @@ risk:
   max_consecutive_losses: 3
   loss_streak_pause_s: 14400      # 4h pause after 3 losing trades in a row
   flat_dust_notional: 5           # a position worth <= 5 USD counts as closed for those two
+  # Effective-leverage cap (risk gate). The broker may allow 100x; this keeps REAL exposure small:
+  # gross notional of all positions / equity <= 1.5x, whatever the broker's margin would permit.
+  # equity = capital + P&L, or the broker's reported equity when lower (read every 30s). At 1.5x a
+  # 100x account sits at a ~6,700% margin level; brokers stop out at 20-50%. Set capital to what is
+  # in the account (or less). Exits are never blocked. See research/leverage/safe_leverage_report.py.
+  leverage:
+    capital: 10000
+    max_effective_leverage: 1.5
+    require_broker_equity: true   # no new entries without a fresh equity reading from the broker
+    min_margin_level_pct: 1000    # broker margin level below this: no new entries
+    margin_alert_level_pct: 500   # below this: CRITICAL alert
   symbols:
     EURUSD: {asset_class: fx}
     GBPUSD: {asset_class: fx}
@@ -163,6 +174,28 @@ strategies:
       rebalance_buffer: 0.2
       lot: "1"
       strategy_id: tvt
+    enabled: false
+    interval: 1d
+    host_mode: process
+  # Same signal, sized by risk per trade with a trailing stop (research/leverage/safe_leverage_report.py:
+  # 2003-2026 max drawdown 15% vs 26%, Sharpe 0.20 vs 0.15, never above the 1.5x cap). Each stop-out
+  # loses about 0.5% of capital, plus any gap past the stop. Not enabled (same warm-up caveat).
+  fx_trend_safe:
+    spec: fluyt.strategies:TrendVolTarget
+    params:
+      symbols: [EURUSD, GBPUSD, AUDUSD, USDJPY, AUDJPY]
+      capital: "10000"        # = risk.leverage.capital
+      lookbacks: [21, 63, 252]
+      vol_window: 60
+      bars_per_year: 260
+      long_only: false
+      max_notional: "9000"
+      rebalance_buffer: 0.2
+      lot: "1"
+      risk_per_trade: 0.005   # 0.5% of capital lost at the stop
+      stop_vol_mult: 3.0      # stop 3 daily standard deviations away, trailed
+      reentry_bars: 20        # after a stop: no same-direction re-entry for 20 days unless the signal flips
+      strategy_id: tvs
     enabled: false
     interval: 1d
     host_mode: process

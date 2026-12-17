@@ -12,6 +12,16 @@
   rebalance only when |target - position| > rebalance_buffer x max(|target|, |position|), so a small
              change in vol does not churn spread costs. Quantities are rounded down to lot.
 
+Risk-per-trade mode (risk_per_trade set, e.g. 0.005 = 0.5%): replaces vol targeting with
+  stop     = stop_vol_mult x daily vol x price away from the entry close (daily vol = risk /
+             sqrt(bars_per_year)); trailed with the price (never loosened) while the trade runs.
+  target   = signal x capital x risk_per_trade / stop distance (%)  -> a stop-out loses at most
+             about risk_per_trade of capital (plus gap/slippage past the stop).
+  exit     = a bar whose low (long) / high (short) touches the stop -> target 0; no re-entry in the
+             same direction for reentry_bars bars unless the signal flips.
+  The stop is checked on completed bars, so on daily bars an exit can come up to a day late; the
+  risk gate's effective-leverage cap (risk.leverage) bounds what such a gap can cost.
+
 Sizing uses a FIXED `capital` (no compounding) because a strategy sees positions, not equity.
 Position comes from the risk gate's view (PortfolioView), so a rejected or missed order is simply
 retried on the next bar. MARKET orders only. Sync, deterministic, picklable.
@@ -51,7 +61,9 @@ class TrendVolTarget(Strategy):
                  target_vol: float = 0.10, lookbacks: Sequence[int] = (21, 63, 252),
                  vol_window: int = 60, bars_per_year: float = 260.0, long_only: bool = False,
                  max_notional: str | Decimal | None = None, rebalance_buffer: float = 0.2,
-                 lot: str | Decimal = "1", strategy_id: str = "tvt") -> None:
+                 lot: str | Decimal = "1", strategy_id: str = "tvt",
+                 risk_per_trade: float | None = None, stop_vol_mult: float = 3.0,
+                 reentry_bars: int = 20) -> None:
         cap, step = Decimal(str(capital)), Decimal(str(lot))
         mx = None if max_notional is None else Decimal(str(max_notional))
         syms = tuple(symbols)
@@ -74,6 +86,18 @@ class TrendVolTarget(Strategy):
             raise ValueError(f"rebalance_buffer must be in [0, 1), got {rebalance_buffer!r}")
         if not (step.is_finite() and step > 0):
             raise ValueError(f"lot must be > 0, got {lot!r}")
+        if risk_per_trade is not None and not (isinstance(risk_per_trade, (int, float))
+                                               and 0 < risk_per_trade <= 0.05):
+            raise ValueError(f"risk_per_trade must be in (0, 0.05], got {risk_per_trade!r}")
+        if not (isinstance(stop_vol_mult, (int, float)) and stop_vol_mult > 0):
+            raise ValueError(f"stop_vol_mult must be > 0, got {stop_vol_mult!r}")
+        if not (isinstance(reentry_bars, int) and reentry_bars >= 0):
+            raise ValueError(f"reentry_bars must be an integer >= 0, got {reentry_bars!r}")
+        self.risk_per_trade = None if risk_per_trade is None else float(risk_per_trade)
+        self.stop_vol_mult, self.reentry_bars = float(stop_vol_mult), reentry_bars
+        self.stops: dict[str, tuple[int, Decimal]] = {}  # symbol -> (direction, stop price)
+        self._stopped: dict[str, tuple[int, int]] = {}  # symbol -> (direction, bar no. of the stop)
+        self._nbar: dict[str, int] = {s: 0 for s in syms}
         self.strategy_id = strategy_id
         self.symbols = syms
         self.capital, self.target_vol, self.lookbacks = cap, float(target_vol), lbs
@@ -90,6 +114,7 @@ class TrendVolTarget(Strategy):
             return False  # duplicate / out-of-order bar: never double count
         self._last_end[bar.symbol] = bar.end_ts
         self._closes[bar.symbol].append(bar.close)
+        self._nbar[bar.symbol] += 1
         return True
 
     def warm_up(self, bars: Sequence[Bar]) -> None:
@@ -107,7 +132,11 @@ class TrendVolTarget(Strategy):
         if self.long_only:
             sig = max(sig, 0.0)
         price = closes[-1]
-        notional = self.capital * Decimal(repr(sig * self.per_symbol_vol / vol))
+        if self.risk_per_trade is not None:
+            stop_pct = self.stop_vol_mult * vol / math.sqrt(self.bars_per_year)
+            notional = self.capital * Decimal(repr(sig * self.risk_per_trade / stop_pct))
+        else:
+            notional = self.capital * Decimal(repr(sig * self.per_symbol_vol / vol))
         if self.max_notional is not None:
             notional = max(-self.max_notional, min(self.max_notional, notional))
         units = (abs(notional) / price / self.lot).to_integral_value(ROUND_DOWN) * self.lot
@@ -120,6 +149,8 @@ class TrendVolTarget(Strategy):
         if tgt is None:
             return []
         pos = view.position(bar.symbol)
+        if self.risk_per_trade is not None:
+            tgt = self._apply_stop(bar, pos, tgt)
         delta = tgt - pos
         if delta == 0 or abs(delta) <= Decimal(repr(self.buffer)) * max(abs(tgt), abs(pos)):
             return []
@@ -134,3 +165,36 @@ class TrendVolTarget(Strategy):
             return [OrderIntent(bar.symbol, side, abs(pos), tag=f"close {tag}"),
                     OrderIntent(bar.symbol, side, qty - abs(pos), tag=f"open {tag}")]
         return [OrderIntent(bar.symbol, side, qty, tag=tag)]
+
+    def _stop_distance(self, symbol: str) -> Decimal:
+        vol = realized_vol(self._closes[symbol], self.vol_window, self.bars_per_year)
+        assert vol is not None  # target() returned a value
+        return self._closes[symbol][-1] * Decimal(repr(self.stop_vol_mult * vol / math.sqrt(self.bars_per_year)))
+
+    def _apply_stop(self, bar: Bar, pos: Decimal, tgt: Decimal) -> Decimal:
+        """Protective (trailing) stop: returns the target after stop handling."""
+        sym, n = bar.symbol, self._nbar[bar.symbol]
+        d_pos = (pos > 0) - (pos < 0)
+        st = self.stops.get(sym)
+        if d_pos and st is not None and st[0] == d_pos:
+            hit = bar.low <= st[1] if d_pos > 0 else bar.high >= st[1]
+            if hit:
+                del self.stops[sym]
+                self._stopped[sym] = (d_pos, n)
+                return ZERO
+        d_tgt = (tgt > 0) - (tgt < 0)
+        sp = self._stopped.get(sym)
+        if sp is not None:
+            if d_tgt == sp[0] and n - sp[1] < self.reentry_bars:
+                return ZERO  # (also keeps retrying an exit that did not go through)
+            del self._stopped[sym]
+        if d_tgt == 0:
+            self.stops.pop(sym, None)
+            return tgt
+        dist = self._stop_distance(sym)
+        level = bar.close - d_tgt * dist
+        if d_pos != d_tgt or st is None or st[0] != d_tgt:
+            self.stops[sym] = (d_tgt, level)  # new entry (re-set every bar until it fills)
+        else:  # trail, never loosen
+            self.stops[sym] = (d_tgt, max(st[1], level) if d_tgt > 0 else min(st[1], level))
+        return tgt

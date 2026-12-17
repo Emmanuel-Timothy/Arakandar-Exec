@@ -37,6 +37,17 @@ risk:
   max_consecutive_losses: 3
   loss_streak_pause_s: 14400
   flat_dust_notional: 5
+  # Effective-leverage cap (risk gate). The broker may allow 100x; this keeps REAL exposure small:
+  # gross notional of all positions / equity <= 1.5x, whatever the broker's margin would permit.
+  # equity = capital + P&L, or the broker's reported equity when lower (read every 30s). At 1.5x a
+  # 100x account sits at a ~6,700% margin level; brokers stop out at 20-50%. Set capital to what is
+  # in the account (or less). Exits are never blocked. See research/leverage/safe_leverage_report.py.
+  leverage:
+    capital: 10000
+    max_effective_leverage: 1.5
+    require_broker_equity: true   # no new entries without a fresh equity reading from the broker
+    min_margin_level_pct: 1000    # broker margin level below this: no new entries
+    margin_alert_level_pct: 500   # below this: CRITICAL alert
   symbols:
     EURUSD: {asset_class: fx}
     GBPUSD: {asset_class: fx}

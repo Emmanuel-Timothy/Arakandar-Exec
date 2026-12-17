@@ -38,6 +38,30 @@ class SymbolLimit(_Strict):
     max_order_notional: Decimal | None = Field(default=None, gt=0)  # tighter single-order cap
 
 
+class LeverageConfig(_Strict):
+    """Effective-leverage cap, independent of what the broker allows (a 100x account is fine; 100x
+    of real exposure is not). effective leverage = gross notional of ALL open positions and pending
+    orders / equity. Non-reducing orders that would push it above max_effective_leverage are
+    rejected; exits always pass.
+
+    equity = capital + P&L since the gate's state began (realized + unrealized), or the broker's
+    reported equity when that is lower and fresh (Reconciler.check_account -> RiskGate.update_account).
+    `capital` is the money the bot may treat as its account: set it to what you deposited (or less).
+    A bigger broker balance never raises the cap above capital-based sizing."""
+
+    capital: Decimal = _Pos
+    max_effective_leverage: Decimal = Field(default=Decimal("1.5"), gt=0, le=5)
+    # Broker equity / margin snapshot older than this is ignored (or blocks entries, see below).
+    max_account_age_s: float = Field(default=120.0, gt=0)
+    # Live on a margin broker: no new entries without a fresh broker equity snapshot.
+    require_broker_equity: bool = False
+    # Broker margin level (equity / used margin, %). Below min_margin_level_pct new entries are
+    # rejected; below margin_alert_level_pct the monitor sends a CRITICAL alert. Brokers usually
+    # stop out at 20-50%. At 1.5x effective on a 100x account the level is ~6,700%.
+    min_margin_level_pct: Decimal = Field(default=Decimal(1000), gt=0)
+    margin_alert_level_pct: Decimal = Field(default=Decimal(500), gt=0)
+
+
 class RiskConfig(_Strict):
     # Per-asset (symbol) max |position| notional, by class default; symbols may override.
     max_position_notional_per_asset: dict[AssetClass, Decimal]
@@ -80,6 +104,7 @@ class RiskConfig(_Strict):
     persist_kill_switch: bool = True
     day_rollover_utc: str = "00:00"  # daily loss limit resets here (HH:MM, UTC)
     symbols: dict[str, SymbolLimit] = {}  # only listed symbols may trade
+    leverage: LeverageConfig | None = None  # effective-leverage cap vs equity (None: off)
 
     @model_validator(mode="after")
     def _complete(self) -> "RiskConfig":

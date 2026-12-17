@@ -22,7 +22,8 @@ def sym(name: str, profit: str, contract: float = 100_000, vmin: float = 0.01, s
 class FakeMt5:
     def __init__(self) -> None:
         self.account = NS(login=LOGIN, server=SERVER, trade_mode=0, currency="USD", margin_mode=0,
-                          trade_allowed=True, trade_expert=True)
+                          trade_allowed=True, trade_expert=True, equity=10_000.0, margin=0.0,
+                          margin_level=0.0, margin_so_mode=0, margin_so_so=50.0)
         self.terminal = NS(connected=True, trade_allowed=True)
         self.symbols: dict[str, NS] = {
             "EURUSD": sym("EURUSD", "USD"),

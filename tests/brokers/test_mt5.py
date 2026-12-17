@@ -307,3 +307,33 @@ async def test_cancel_all_only_touches_own_magic():
     fake.orders = [NS(ticket=1, magic=861_001, comment="a"), NS(ticket=2, magic=7, comment="manual")]
     await b.cancel_all()
     assert [o.ticket for o in fake.orders] == [2]
+
+
+# ---- account (risk.leverage) ------------------------------------------------------------------
+async def test_get_account_reads_equity_margin_and_stop_out():
+    b, fake, _, clock = mk()
+    await b.start()
+    fake.account.__dict__.update(equity=10_150.5, margin=150.0, margin_level=6767.0,
+                                 margin_so_mode=0, margin_so_so=50.0)
+    a = await b.get_account()
+    assert a.equity == D("10150.5") and a.margin_used == D("150.0")
+    assert a.margin_level_pct == D("6767.0") and a.stop_out_level_pct == D("50.0")
+    assert a.ts == clock.t
+
+
+async def test_get_account_flat_and_money_stop_out_mode():
+    b, fake, _, _ = mk()
+    await b.start()
+    fake.account.__dict__.update(equity=10_000.0, margin=0.0, margin_level=0.0,
+                                 margin_so_mode=1, margin_so_so=100.0)
+    a = await b.get_account()
+    assert a.margin_level_pct is None and a.stop_out_level_pct is None
+
+
+async def test_get_account_unavailable_is_transient():
+    from fluyt.execution.broker import TransientBrokerError
+    b, fake, _, _ = mk()
+    await b.start()
+    fake.account_info = lambda: None  # type: ignore[method-assign]
+    with pytest.raises(TransientBrokerError):
+        await b.get_account()

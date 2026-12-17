@@ -11,7 +11,10 @@ Reconciler.check_positions()   gate positions vs the broker. Spot brokers (Balan
                                (sells would fail or oversell). Margin/CFD brokers with signed net
                                positions (PositionSource, e.g. MT5): two-sided, any difference
                                beyond tolerance either way (longs AND shorts) trips it.
-Reconciler.run()               both of the above on a timer, off the order path.
+Reconciler.check_account()     margin/CFD brokers with get_account (AccountSource): equity and
+                               margin level -> RiskGate.update_account, for the effective-leverage
+                               cap (risk.leverage) and the monitor's margin alerts.
+Reconciler.run()               all of the above on a timer, off the order path.
 
 Nothing here resets the kill switch. An order the broker still cannot answer for at startup trips
 it (persisted), so the bot never trades on top of an unknown position.
@@ -36,6 +39,7 @@ from fluyt.execution.journal import (
 )
 from fluyt.execution.logsink import LogSink
 from fluyt.execution.protocols import KillSwitch
+from fluyt.models import AccountState
 
 if TYPE_CHECKING:
     from fluyt.execution.executor import OrderExecutor
@@ -64,6 +68,7 @@ class Reconciler:
         self._cfg, self._ex, self._broker, self._gate = cfg, executor, broker, gate
         self._journal, self._kill, self._sink, self._clock = journal, kill_switch, sink, clock
         self._last_pos_check = float("-inf")
+        self._last_acct_check = float("-inf")
 
     # ---- unresolved orders ------------------------------------------------------------------
     async def resolve_open(self, *, startup: bool = False) -> int:
@@ -180,6 +185,19 @@ class Reconciler:
         self._sink.emit("position_check_ok", assets=sorted(syms))
         return True
 
+    # ---- account equity / margin -----------------------------------------------------------
+    async def check_account(self) -> AccountState | None:
+        """Read equity and margin level and hand them to the gate. None if the broker cannot."""
+        get = getattr(self._broker, "get_account", None)
+        if get is None:
+            return None
+        c = self._cfg
+        acct: AccountState = await call_with_retry(
+            get, timeout=c.broker_timeout_s, retries=c.broker_retries,
+            backoff_base=c.backoff_base_s, backoff_max=c.backoff_max_s, retry_on_timeout=True)
+        self._gate.update_account(acct)
+        return acct
+
     # ---- background loop --------------------------------------------------------------------
     async def run(self) -> None:
         while True:
@@ -194,6 +212,9 @@ class Reconciler:
             if now - self._last_pos_check >= self._cfg.position_check_s:
                 if await self.check_positions() is not None:
                     self._last_pos_check = now
+            if now - self._last_acct_check >= self._cfg.account_check_s:
+                self._last_acct_check = now  # a failure retries next period, not every tick
+                await self.check_account()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - never die; the monitor alerts on this

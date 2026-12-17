@@ -37,7 +37,7 @@ from fluyt.brokers.oanda.config import OandaConfig
 from fluyt.execution.broker import (
     BrokerError, BrokerOrderNotFound, TransientBrokerError, call_with_retry,
 )
-from fluyt.models import AssetClass, Fill, Order, OrderType, Side
+from fluyt.models import AccountState, AssetClass, Fill, Order, OrderType, Side
 from fluyt.oanda import OandaCredentials, credentials
 
 if TYPE_CHECKING:
@@ -252,6 +252,21 @@ class OandaBroker:
             raise TransientBrokerError(f"cancel_all failed for {len(errors)} order(s): {errors[0]}")
 
     # ---- order building / parsing -----------------------------------------------------
+    # ---- AccountSource (risk.leverage, margin alerts) -------------------------------------
+    async def get_account(self) -> AccountState:
+        """NAV, used margin and margin level (NAV / marginUsed). OANDA closes positions out when
+        NAV falls to half of the margin used, i.e. a margin level of 50%."""
+        now = self._clock()
+        data = await self._read("GET", f"{self._acct}/summary")
+        a = data.get("account") if isinstance(data, dict) else None
+        if not isinstance(a, dict) or "NAV" not in a or "marginUsed" not in a:
+            raise TransientBrokerError("OANDA account summary without NAV / marginUsed")
+        if a.get("currency") != self._base:
+            raise BrokerError(f"OANDA account currency changed to {a.get('currency')!r}")
+        nav, used = self._dec(a["NAV"]), self._dec(a["marginUsed"])
+        level = nav / used * 100 if used > 0 else None
+        return AccountState(nav, used, now, level, Decimal(50))
+
     def _order_body(self, o: Order, inst: Instrument) -> dict[str, Any]:
         r = self._rules[inst.venue_symbol]
         if o.qty <= 0 or not o.qty.is_finite():

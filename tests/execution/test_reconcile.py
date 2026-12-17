@@ -259,3 +259,42 @@ def test_net_positions_skipped_while_order_runs(tmp_path):
     _hold(e, "EURUSD", "1000")
     e.ex.current_cid = "busy"
     assert run(e.rec.check_positions()) is None and not e.kill.is_tripped
+
+
+# ---- account equity / margin -----------------------------------------------------------------
+class AccountBroker(ScriptBroker):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def get_account(self):
+        from fluyt.models import AccountState
+        self.calls += 1
+        return AccountState(D(9000), D(150), 1_000_000.0, D(6000), D(50))
+
+
+def test_check_account_pushes_snapshot_into_gate(tmp_path):
+    e = Env(tmp_path, broker=AccountBroker())
+    e.rec._broker = e.broker
+    a = run(e.rec.check_account())
+    assert a is not None and a.margin_level_pct == D(6000)
+    assert e.gate._account is a
+
+
+def test_check_account_skipped_without_capability(tmp_path):
+    e = Env(tmp_path, broker=ScriptBroker())
+    e.rec._broker = e.broker
+    assert run(e.rec.check_account()) is None
+
+
+def test_tick_checks_account_every_period(tmp_path):
+    b = AccountBroker()
+    e = Env(tmp_path, broker=b, account_check_s=30.0)
+    e.rec._broker = b
+    run(e.rec.tick())
+    e.clock.t += 10
+    run(e.rec.tick())
+    assert b.calls == 1
+    e.clock.t += 25
+    run(e.rec.tick())
+    assert b.calls == 2

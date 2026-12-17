@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Protocol, TypeVar
 
-from fluyt.models import Fill, Order
+from fluyt.models import AccountState, Fill, Order
 
 T = TypeVar("T")
 
@@ -49,6 +49,13 @@ class BalanceSource(Protocol):
     async def get_balances(self) -> dict[str, Decimal]:
         """Total holding per asset (free + locked)."""
         ...
+
+
+class AccountSource(Protocol):
+    """Optional broker capability (margin/CFD brokers): equity and margin level, polled by the
+    reconciler and pushed into the risk gate's effective-leverage check (risk.leverage)."""
+
+    async def get_account(self) -> AccountState: ...
 
 
 async def call_with_retry(
