@@ -6,8 +6,10 @@ The endpoints are pasardana.id's own undocumented JSON API, as used by its fund 
   /api/FundService/GetSnapshot?fundId=ID&snapshotTimestamp=undefined&username=anonymous
       -> {Detail: {MaxSubscriptionFee, MaxRedemptionFee, MaxInvestmentManagerFee, MinSubNum, ...},
           NetAssetValues: [{Date, Value}], AssetUnderManagements: [{Date, Value}], Performances: [...]}
-They are not a public API: field names come from open-source scrapers, not documentation, and the
-site may require a browser session cookie. The client first loads /fund/search to pick up cookies.
+They are not a public API (no documentation, may change without notice). Checked live 2026-12-18:
+plain HTTPS works, the list already carries AUM/YearlyReturn/LastUpdate (used to pre-filter), the
+snapshot holds ~240 daily NAVs (one year), returns are fractions, and unknown fee fields read
+"0,999%". The client still loads /fund/search first in case the site starts requiring cookies.
 Any failure raises SourceError; the caller falls back to the cache and hand-made files.
 """
 from __future__ import annotations
@@ -56,6 +58,8 @@ def nav_stats(points: Sequence[tuple[date, float]], as_of: date | None = None
     ret = None
     if base and (target - base[-1][0]).days <= 10:
         ret = (end_v / base[-1][1] - 1) * 100
+    elif not base and hist >= 358:  # pasardana serves ~240 trading days: may start a day or two late
+        ret = (end_v / window[0][1] - 1) * 100
     yr = [p for p in window if p[0] >= target]
     # Log returns per observation, de-trended by the average daily drift and scaled by sqrt(gap):
     # a Monday NAV that carries three days of money-market accrual is not volatility.
@@ -83,12 +87,29 @@ def _series(items: Any) -> list[tuple[date, float]]:
     return out
 
 
+def _frac_pct(x: Any) -> float | None:
+    """Pasardana returns are fractions (-0.0511 = -5.11%)."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v * 100 if math.isfinite(v) else None
+
+
+def _fee(*vals: Any) -> float | None:
+    """First usable fee. Pasardana fills unknown fee fields with 0,999%: treat that as unknown."""
+    for v in vals:
+        f = parse_pct(v)
+        if f is not None and abs(f - 0.999) > 1e-9:
+            return f
+    return None
+
+
 def _perf_1y(perfs: Any) -> float | None:
-    """Fallback when the NAV history is short: Performances[] entry whose Period reads as 1 year."""
+    """Fallback when the NAV history is short: Performances[] entry for 12 months."""
     for p in perfs or []:
-        per = str(p.get("Period", "")).strip().lower().replace(" ", "")
-        if per in ("1tahun", "1thn", "1y", "1year", "oneyear", "y1"):
-            return parse_pct(p.get("Return"))
+        if str(p.get("Period", "")).strip().lower() in ("12", "1 tahun", "1y"):
+            return _frac_pct(p.get("Return"))
     return None
 
 
@@ -113,8 +134,23 @@ def parse_list_item(it: dict[str, Any], cfg: AdvisorConfig) -> dict[str, Any] | 
             ipo = parse_date(str(it["IpoDate"]))
         except DataError:
             pass
+    aum = it.get("AssetUnderManagement")
+    aum = float(aum) if isinstance(aum, (int, float)) else None
+    if aum is not None and aum < cfg.filters.min_aum_idr:
+        return None
+    last = None
+    if it.get("LastUpdate"):
+        try:
+            last = parse_date(str(it["LastUpdate"]))
+        except DataError:
+            pass
+    if last is not None and (date.today() - last).days > 14:
+        return None  # stale NAV: would be skipped anyway, save the detail call
     return {"id": f"pasardana:{fid}", "name": str(it["Name"]).strip(), "category": cat, "currency": ccy,
-            "sharia": sharia, "inception": ipo, "source": "pasardana"}
+            "sharia": sharia, "inception": ipo, "source": "pasardana",
+            "manager": str(it.get("InvestmentManagerName") or ""), "aum_idr": aum,
+            "return_1y_pct": _frac_pct(it.get("YearlyReturn")),
+            "mgmt_fee_pct": _fee(it.get("InvestmentManagerFee")), "as_of": last}
 
 
 def _int(x: Any) -> int:
@@ -125,19 +161,26 @@ def _int(x: Any) -> int:
 
 
 def parse_snapshot(base: dict[str, Any], snap: dict[str, Any]) -> Fund:
+    """base: parse_list_item output (its list-level return/AUM/fee are fallbacks)."""
     det = snap.get("Detail") or {}
     navs = _series(snap.get("NetAssetValues"))
     aums = _series(snap.get("AssetUnderManagements"))
     ret, vol, mdd, hist = nav_stats(navs)
     if ret is None:
         ret = _perf_1y(snap.get("Performances"))
-    return Fund(**base, aum_idr=max(aums)[1] if aums else None, history_days=hist or None,
+    if ret is None:
+        ret = base.get("return_1y_pct")
+    if hist and base.get("inception"):  # the snapshot holds ~1y of NAV; age comes from the IPO date
+        hist = max(hist, (max(navs)[0] - base["inception"]).days)
+    keep = {k: v for k, v in base.items() if k not in ("return_1y_pct", "aum_idr", "mgmt_fee_pct", "as_of")}
+    return Fund(**keep, aum_idr=max(aums)[1] if aums else base.get("aum_idr"), history_days=hist or None,
                 return_1y_pct=ret, vol_1y_pct=vol, max_drawdown_pct=mdd,
-                mgmt_fee_pct=parse_pct(det.get("MaxInvestmentManagerFee")),
-                sub_fee_pct=parse_pct(det.get("MaxSubscriptionFee")),
-                red_fee_pct=parse_pct(det.get("MaxRedemptionFee")),
+                mgmt_fee_pct=_fee(det.get("InvestmentManagerFee"), det.get("MaxInvestmentManagerFee"))
+                if det else base.get("mgmt_fee_pct"),
+                sub_fee_pct=_fee(det.get("SubscriptionFee"), det.get("MaxSubscriptionFee")),
+                red_fee_pct=_fee(det.get("RedemptionFee"), det.get("MaxRedemptionFee")),
                 min_sub_idr=parse_pct(det.get("MinSubNum")),
-                as_of=max(navs)[0] if navs else None)
+                as_of=max(navs)[0] if navs else base.get("as_of"))
 
 
 class PasardanaClient:

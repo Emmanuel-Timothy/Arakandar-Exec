@@ -275,9 +275,9 @@ by hand in your bank / Bibit / Bareksa app.
 
 Data:
 - **Reksa dana**: pasardana.id's internal JSON API (fund list + per-fund snapshot: daily NAV, AUM,
-  fees). Free, no key, but **undocumented**: field names come from open-source scrapers and the site
-  may require a browser session. A full run details ~all IDR money-market + fixed-income funds at
-  ~1.5 s each (10-15 min). Results are cached in `state/advisor_funds.json`; if the site fails the
+  fees). Free, no key, plain HTTPS, but **undocumented**, so it can change without notice. Tested
+  live 2026-12-18: ~1,540 funds listed, ~265 IDR money-market + fixed-income funds pass the AUM and
+  freshness pre-filter, and a full run takes ~7 minutes. Results are cached in `state/advisor_funds.json`; if the site fails the
   report uses the cache and says how old it is. `advisor.fund_files` adds a hand-made CSV
   (see `config/reksadana.example.csv`), which also overrides a pasardana fund of the same name.
 - **SBN ritel**: `config/sbn_retail.csv`, maintained by hand. DJPPR publishes offers as web pages and

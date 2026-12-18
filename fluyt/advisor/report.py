@@ -15,9 +15,9 @@ def _idr(x: float | None) -> str:
     if x is None:
         return "?"
     if x >= 1e12:
-        return f"Rp{x / 1e12:.1f}T"
+        return f"Rp{x / 1e12:.1f} triliun"
     if x >= 1e9:
-        return f"Rp{x / 1e9:.0f}M"
+        return f"Rp{x / 1e9:.0f} miliar"
     return f"Rp{x:,.0f}".replace(",", ".")
 
 

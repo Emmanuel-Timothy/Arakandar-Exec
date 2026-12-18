@@ -98,8 +98,14 @@ def test_nav_stats_short_history_has_no_1y() -> None:
 
 def test_parse_list_item_filters(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
-    ok = {"Id": 5, "Name": "RDPU X", "Type": 3, "Currency": 0, "Sharia": False, "IpoDate": "2018-01-01"}
-    assert parse_list_item(ok, cfg)["category"] == "money_market"  # type: ignore[index]
+    ok = {"Id": 5, "Name": "RDPU X", "Type": 3, "Currency": 0, "Sharia": False, "IpoDate": "2018-01-01",
+          "AssetUnderManagement": 5e11, "YearlyReturn": 0.0512, "InvestmentManagerFee": "Maks 0.30%",
+          "LastUpdate": date.today().isoformat() + "T00:00:00"}
+    item = parse_list_item(ok, cfg)
+    assert item and item["category"] == "money_market" and item["return_1y_pct"] == pytest.approx(5.12)
+    assert item["mgmt_fee_pct"] == 0.3 and item["aum_idr"] == 5e11
+    assert parse_list_item({**ok, "AssetUnderManagement": 1e9}, cfg) is None   # too small: no detail call
+    assert parse_list_item({**ok, "LastUpdate": "2026-01-01T00:00:00"}, cfg) is None  # stale NAV
     assert parse_list_item({**ok, "Type": 1}, cfg) is None          # equity not in default categories
     assert parse_list_item({**ok, "Currency": 1}, cfg) is None      # USD fund
     assert parse_list_item({**ok, "Id": 0}, cfg) is None            # placeholder row
@@ -118,8 +124,11 @@ def test_parse_snapshot() -> None:
     assert f.mgmt_fee_pct == 1.0 and f.red_fee_pct == 0 and f.aum_idr == 2e12 and f.min_sub_idr == 10000
     assert f.return_1y_pct and 5 < f.return_1y_pct < 6 and f.as_of is not None
     short = parse_snapshot(base, {"NetAssetValues": _navs(100, 0.0001),
-                                  "Performances": [{"Period": "1 Tahun", "Return": 4.2}]})
-    assert short.return_1y_pct == 4.2  # falls back to the site's own 1y figure
+                                  "Performances": [{"Period": 12, "Return": 0.042}]})
+    assert short.return_1y_pct == pytest.approx(4.2)  # site's own 12-month figure (a fraction)
+    ph = parse_snapshot(base, {"Detail": {"InvestmentManagerFee": "Maks 0.30%", "RedemptionFee": "Maks. 0,999%",
+                                          "MaxRedemptionFee": "0,999%"}, "NetAssetValues": _navs(400, 0.0001)})
+    assert ph.mgmt_fee_pct == 0.3 and ph.red_fee_pct is None  # 0,999% is pasardana's "unknown"
 
 
 def test_client_pages_and_snapshots(tmp_path: Path) -> None:
