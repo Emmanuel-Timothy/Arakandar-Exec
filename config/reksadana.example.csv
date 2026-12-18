@@ -1,0 +1,7 @@
+# Optional hand-made fund list for `python -m fluyt advise` (advisor.fund_files), e.g. copied from
+# Bibit / Bareksa / a fund fact sheet. Use it when pasardana.id is unreachable, or to add funds.
+# Required: name, category (pasar uang | pendapatan tetap | campuran | saham | money_market ...),
+# return_1y_pct. Percent columns are plain numbers (5.1 = 5.1%). max_drawdown_pct is <= 0.
+# A fund here with the same name as a pasardana fund replaces it. The row below is a made-up example.
+name,category,return_1y_pct,vol_1y_pct,max_drawdown_pct,aum_idr,mgmt_fee_pct,red_fee_pct,sharia,inception,as_of
+Contoh Pasar Uang (example only),pasar uang,5.10,0.30,0.00,2500000000000,0.75,0,no,2018-01-02,

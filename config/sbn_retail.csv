@@ -1,0 +1,10 @@
+# SBN ritel offers for `python -m fluyt advise`. Add each new series when DJPPR (Kemenkeu) announces it:
+# there is no machine-readable official feed. Check coupons at djppr.kemenkeu.go.id before buying.
+# coupon_type: fixed (ORI, SR) or floating (SBR, ST: coupon follows BI-Rate, never below this floor).
+# tradable: blank = ORI/SR/FR yes, others no. Dates: YYYY-MM-DD. Lines starting with # are ignored.
+# The rows below are 2026 series as reported by Bareksa / Bisnis.com (Jul-Sep 2026); verify before use.
+series,kind,tenor_years,coupon_pct,coupon_type,offer_start,offer_end,tradable,min_buy_idr,note
+ORI030T3,ORI,3,6.90,fixed,2026-07-06,2026-07-30,,1000000,
+ORI030T6,ORI,6,7.00,fixed,2026-07-06,2026-07-30,,1000000,
+SBR015T2,SBR,2,6.75,floating,2026-09-28,2026-10-22,,1000000,early redemption allowed
+SBR015T4,SBR,4,6.85,floating,2026-09-28,2026-10-22,,1000000,early redemption allowed
