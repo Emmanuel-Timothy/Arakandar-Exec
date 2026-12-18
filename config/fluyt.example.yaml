@@ -189,3 +189,12 @@ strategies:
     warmup_url: https://testnet.binance.vision   # SAME network as feeds.binance.ws_url. Testnet
                               # prices are not real market prices: on testnet this checks the
                               # plumbing, not the strategy.
+
+advisor:                 # python -m fluyt advise [--send] [--loop]: SBN + reksa dana picks. RECOMMEND ONLY, never trades.
+  categories: [money_market, fixed_income]   # add balanced / equity to rank those too
+  top_n: 3
+  filters: {currency: IDR, min_aum_idr: 100000000000, min_history_days: 365}
+  sbn_files: [config/sbn_retail.csv]         # add each new ORI/SR/SBR/ST series here when DJPPR announces it
+  fund_files: []                              # optional CSV, see config/reksadana.example.csv
+  bi_rate_pct: 6.25                           # update when BI changes it
+  deposit_rate_pct: 4.5                       # your bank's 12m deposit rate, for comparison

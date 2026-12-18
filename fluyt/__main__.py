@@ -4,6 +4,7 @@
   python -m fluyt run   [--broker sim|binance|oanda|mt5] [--no-strategies] [--test-order BTCUSD:buy:0.0002 [--round-trip]]
   python -m fluyt kill  [reason]                     halt all trading (touches the kill file)
   python -m fluyt reduce-only [reason] | --off       exits only / back to normal (reduce-only file)
+  python -m fluyt advise [--offline] [--send] [--loop]  SBN + reksa dana picks (recommend only, no orders)
 
 Paper is the default. --broker binance uses the Binance TESTNET and --broker oanda the OANDA
 PRACTICE account (--broker mt5 a MetaTrader 5 DEMO account) unless the config is live, and a live config additionally needs --confirm-live. Ctrl-C / SIGTERM shut down gracefully.
@@ -106,6 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
     n = sub.add_parser("news", help="refresh the news calendar once and list upcoming blackouts")
     n.add_argument("--days", type=float, default=7.0, help="how far ahead to list (default 7)")
     n.add_argument("--offline", action="store_true", help="cache and news.files only, no fetch")
+    a = sub.add_parser("advise", help="rank Indonesian SBN and reksa dana and print (or send) the top "
+                                      "picks; recommendation only, never places orders")
+    a.add_argument("--offline", action="store_true", help="cache and advisor files only, no fetch")
+    a.add_argument("--send", action="store_true", help="also send the picks to Telegram "
+                                                       "(FLUYT_TELEGRAM_BOT_TOKEN / FLUYT_TELEGRAM_CHAT_ID)")
+    a.add_argument("--loop", action="store_true", help="repeat every advisor.interval_s (default weekly)")
     return p
 
 
@@ -289,6 +296,29 @@ def cmd_news(app: AppConfig, days: float, offline: bool) -> int:
     return EXIT_OK
 
 
+def cmd_advise(app: AppConfig, offline: bool, send: bool, loop: bool) -> int:
+    """Separate from `run`: nothing here can reach the executor, the risk gate or a broker."""
+    from fluyt.advisor.runner import run_once
+
+    async def go() -> int:
+        while True:
+            try:
+                res = await run_once(app.advisor, offline=offline, send=send)
+                print(res.text, flush=True)
+                if send and app.advisor.telegram and not res.sent:
+                    print("telegram send FAILED (see log)", file=sys.stderr)
+                    if not loop:
+                        return EXIT_ERROR
+            except Exception as e:  # noqa: BLE001 - a bad run must not kill the weekly loop
+                log.error("advisor run failed: %r", e)
+                if not loop:
+                    return EXIT_ERROR
+            if not loop:
+                return EXIT_OK
+            await asyncio.sleep(app.advisor.interval_s)
+    return asyncio.run(go())
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.log_level)
@@ -304,6 +334,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_reduce_only(app, " ".join(args.reason), args.off)
         if args.cmd == "news":
             return cmd_news(app, args.days, args.offline)
+        if args.cmd == "advise":
+            return cmd_advise(app, args.offline, args.send, args.loop)
         app = with_replay(app, args)
         if args.cmd == "check":
             return cmd_check(app, args.broker, args.confirm_live, os.environ)

@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fluyt.advisor.config import AdvisorConfig
 from fluyt.backtest.config import BacktestConfig
 from fluyt.brokers.binance.config import BinanceConfig
 from fluyt.brokers.binance_futures.config import BinanceFuturesConfig
@@ -208,6 +209,7 @@ class AppConfig(_Strict):
     mt5: Mt5Config | None = None  # broker adapter; feed settings live under feeds.mt5
     monitoring: MonitoringConfig = MonitoringConfig()
     news: NewsConfig = NewsConfig()  # scheduled-event entry blackouts (off unless enabled)
+    advisor: AdvisorConfig = AdvisorConfig()  # SBN/reksa dana picks; recommend-only, never trades
     backtest: BacktestConfig = BacktestConfig()  # simulation only; never read by live code
     strategies: dict[str, StrategyConfig] = {}  # name -> strategy; live only when enabled
 

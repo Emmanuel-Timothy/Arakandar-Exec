@@ -264,6 +264,34 @@ python -m fluyt run   --config config/fluyt.mt5.yaml --broker mt5 --test-order E
   in the market-hours calendar; no MT5 history download for backtests; never tested against a real
   terminal (only an in-memory stand-in).
 
+## Bonds and reksa dana advisor (`fluyt/advisor`, recommendation only)
+
+`python -m fluyt advise` ranks Indonesian retail government bonds (SBN ritel: ORI, SR, SBR, ST) and
+mutual funds (reksa dana) and prints the top picks; `--send` also sends them to Telegram (same
+`FLUYT_TELEGRAM_BOT_TOKEN` / `FLUYT_TELEGRAM_CHAT_ID` as alerts); `--loop` repeats every
+`advisor.interval_s` (weekly). **It never buys anything**: it is a separate command, not part of
+`run`, and imports nothing from the executor, risk gate or brokers (a test enforces this). You buy
+by hand in your bank / Bibit / Bareksa app.
+
+Data:
+- **Reksa dana**: pasardana.id's internal JSON API (fund list + per-fund snapshot: daily NAV, AUM,
+  fees). Free, no key, plain HTTPS, but **undocumented**, so it can change without notice. Tested
+  live 2026-12-18: ~1,540 funds listed, ~265 IDR money-market + fixed-income funds pass the AUM and
+  freshness pre-filter, and a full run takes ~7 minutes. Results are cached in `state/advisor_funds.json`; if the site fails the
+  report uses the cache and says how old it is. `advisor.fund_files` adds a hand-made CSV
+  (see `config/reksadana.example.csv`), which also overrides a pasardana fund of the same name.
+- **SBN ritel**: `config/sbn_retail.csv`, maintained by hand. DJPPR publishes offers as web pages and
+  PDFs, not a feed, so add each new series (coupon, dates) when it is announced. The report lists
+  open offers, ones opening within `sbn_upcoming_days`, and recent ORI/SR still tradable.
+- **FR series (secondary market)**: not covered; no free, code-reachable price source was found.
+- Benchmarks (`bi_rate_pct`, `deposit_rate_pct`) are config values: update them when they change.
+
+Ranking: per category, `1y return - vol_penalty x volatility - drawdown_penalty x |max drawdown|`
+(1y return is NAV change, so already after the fund's own fees). Funds are skipped below
+`filters.min_aum_idr` (Rp100 miliar), with under a year of history, or with NAV older than 14 days.
+Default categories are money market and fixed income; add `balanced` / `equity` to see more.
+SBN coupons are shown after the 10% final tax, deposits after 20%.
+
 ## Executor (`fluyt/execution`)
 
 The only code path that places orders.
