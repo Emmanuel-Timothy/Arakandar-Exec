@@ -250,6 +250,9 @@ class AppConfig(_Strict):
             sym = s.params.get("symbol")
             if sym is not None and sym not in self.instruments:
                 raise ValueError(f"strategies.{name}: symbol {sym!r} not in instruments")
+            for leg in s.params.get("legs") or ():
+                if leg not in self.instruments:
+                    raise ValueError(f"strategies.{name}: leg {leg!r} not in instruments")
         return self
 
     @property

@@ -61,6 +61,8 @@ PAIRS: dict[str, PairSpec] = {
     "USDCAD": PairSpec("Canada", None, 5),
     "USDCHF": PairSpec("Switzerland", None, 5),
     "AUDJPY": PairSpec("Japan", "Australia", 3),
+    "EURGBP": PairSpec("United Kingdom", "Euro", 5),
+    "AUDNZD": PairSpec("New Zealand", "Australia", 5),
     "EURJPY": PairSpec("Japan", "Euro", 3),
     "GBPJPY": PairSpec("Japan", "United Kingdom", 3),
 }

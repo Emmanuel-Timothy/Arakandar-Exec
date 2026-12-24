@@ -30,6 +30,7 @@ class FakeMt5:
             "USDJPY": sym("USDJPY", "JPY", point=0.001),
             "XAUUSD": sym("XAUUSD", "USD", contract=100, point=0.01, filling=2),
             "GBPUSD": sym("GBPUSD", "USD"),
+            "EURGBP": sym("EURGBP", "GBP"),
             "XTIUSD": sym("XTIUSD", "USD", contract=1000, point=0.001),
             "US500": sym("US500", "USD", contract=1, vmin=0.1, step=0.1, point=0.01),
         }
@@ -38,6 +39,7 @@ class FakeMt5:
             "USDJPY": NS(bid=150.0, ask=150.02, time_msc=1),
             "XAUUSD": NS(bid=2000.0, ask=2000.5, time_msc=1),
             "GBPUSD": NS(bid=1.3, ask=1.3001, time_msc=1),
+            "EURGBP": NS(bid=0.8461, ask=0.8463, time_msc=1),
             "XTIUSD": NS(bid=70.0, ask=70.03, time_msc=1),
             "US500": NS(bid=6000.0, ask=6000.5, time_msc=1),
         }

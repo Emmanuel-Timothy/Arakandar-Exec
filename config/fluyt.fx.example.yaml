@@ -1,6 +1,6 @@
 # Forex + metals on OANDA. Copy to config/fluyt.fx.yaml and run with:
-#   python -m fluyt check --config config/fluyt.fx.yaml --broker oanda
-#   python -m fluyt run   --config config/fluyt.fx.yaml --broker oanda      # OANDA PRACTICE account
+#   python -m fluyt --config config/fluyt.fx.yaml check --broker oanda
+#   python -m fluyt --config config/fluyt.fx.yaml run --broker oanda      # OANDA PRACTICE account
 # No secrets here. Env: OANDA_PRACTICE_API_TOKEN + OANDA_PRACTICE_ACCOUNT_ID (paper);
 # OANDA_API_TOKEN + OANDA_ACCOUNT_ID (live only). The price stream needs them too, even with --broker sim.
 mode: paper            # paper (default) | live

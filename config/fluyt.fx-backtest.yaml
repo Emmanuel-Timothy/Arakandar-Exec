@@ -24,6 +24,7 @@ risk:
     AUDUSD: {asset_class: fx}
     USDJPY: {asset_class: fx}
     AUDJPY: {asset_class: fx}
+    EURGBP: {asset_class: fx}
 
 base_currency: USD
 instruments:
@@ -32,9 +33,11 @@ instruments:
   AUDUSD: {venue: oanda, venue_symbol: AUD_USD, base_asset: AUD, quote_ccy: USD, hours: fx}
   USDJPY: {venue: oanda, venue_symbol: USD_JPY, base_asset: USD, quote_ccy: JPY, hours: fx}
   AUDJPY: {venue: oanda, venue_symbol: AUD_JPY, base_asset: AUD, quote_ccy: JPY, hours: fx}
+  EURGBP: {venue: oanda, venue_symbol: EUR_GBP, base_asset: EUR, quote_ccy: GBP, hours: fx}
 
 feeds:
   fx:
+    GBP: {fixed_rate: 1.30}       # config validation only; see JPY
     JPY: {fixed_rate: 0.00918}    # config validation only; backtests read backtest.fx_rates
 
 backtest:
@@ -51,7 +54,7 @@ backtest:
   enforce_cash: false             # margin account: exposure bounded by the risk limits
   # JPY P&L converted at ONE rate (mean USD/JPY 2003-2026 = 108.9). Sizing is in USD at that
   # rate, so % returns are right; the error is the yen move between entry and exit of a trade.
-  fx_rates: {JPY: 0.00918}
+  fx_rates: {JPY: 0.00918, GBP: 1.30}
   annualization_days: 260
   data_dir: data/klines
 
@@ -92,6 +95,13 @@ strategies:
       stop_vol_mult: 3.0
       reentry_bars: 20
       strategy_id: tvs
+    enabled: false
+    interval: 1d
+    host_mode: inline
+  # EUR/GBP range trading (plain; the switches are in research/fx_ideas/combo_report.py).
+  eurgbp_range:
+    spec: fluyt.strategies:RangeCombo
+    params: {symbol: EURGBP, capital: "10000", risk_per_trade: 0.005, lot: "1"}
     enabled: false
     interval: 1d
     host_mode: inline
