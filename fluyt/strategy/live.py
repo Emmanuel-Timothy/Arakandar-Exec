@@ -1,6 +1,6 @@
 """Live wiring for the `strategies:` config: one StrategyHost + OrderFactory + StrategyRunner per
 enabled entry. ORDER PATH: runners only call executor.submit() (the ONE executor, risk gate
-first). Warm-up fetches public klines and calls Strategy.warm_up, which cannot place orders."""
+first). Warm-up fetches public klines (or MT5 terminal history) and calls Strategy.warm_up, which cannot place orders."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
+from fluyt.backtest.data import interval_s
 from fluyt.backtest.download import BinanceKlineClient
 from fluyt.strategy.base import Bar
 from fluyt.strategy.host import StrategyHost
@@ -23,6 +24,7 @@ from fluyt.strategy.runner import PositionSource, StrategyRunner, Submitter, Tic
 
 if TYPE_CHECKING:
     from fluyt.config import AppConfig
+    from fluyt.mt5 import Mt5Session
     from fluyt.strategy.config import StrategyConfig
 
 log = logging.getLogger("fluyt.strategy")
@@ -38,6 +40,9 @@ def check_warmup_venue(app: AppConfig, name: str, cfg: StrategyConfig) -> None:
     mainnet, and mixing them fakes a crossover on the first live bar."""
     if cfg.warmup_bars == 0:
         return
+    ins = [app.instruments.get(s) for s in cfg.factory()().symbols]
+    if ins and all(i is not None and i.venue == "mt5" for i in ins):
+        return  # history comes from the same terminal (and account) as the live prices
     if not cfg.warmup_url:
         raise ValueError(f"strategies.{name}: warmup_bars > 0 needs warmup_url")
     feed_testnet = "testnet" in app.feeds.binance.ws_url
@@ -51,7 +56,8 @@ async def fetch_warmup(app: AppConfig, cfg: StrategyConfig, symbols: tuple[str, 
                        sleep: Callable[[float], Any] = asyncio.sleep) -> list[Bar]:
     """The last cfg.warmup_bars COMPLETED bars per symbol, prices in base currency (at the current
     FX rate: fine for USDT~USD, documented approximation), merged oldest first."""
-    step = cfg.interval_s
+    interval = cfg.warmup_interval or cfg.interval
+    step = interval_s(interval)
     end_ms = int(math.floor(now / step) * step * 1000)  # start of the bar still forming
     start_ms = end_ms - cfg.warmup_bars * step * 1000
     out: list[Bar] = []
@@ -67,10 +73,48 @@ async def fetch_warmup(app: AppConfig, cfg: StrategyConfig, symbols: tuple[str, 
             rate = fx(ins.quote_ccy)
         if rate is None:
             raise ValueError(f"no trusted {ins.quote_ccy}->{app.base_currency} rate for warm-up")
-        for k in await client.fetch(ins.venue_symbol, cfg.interval, start_ms, end_ms):
+        for k in await client.fetch(ins.venue_symbol, interval, start_ms, end_ms):
             s = k.open_ms / 1000
             out.append(Bar(sym, s, s + step, k.open * rate, k.high * rate, k.low * rate,
                            k.close * rate, k.volume))
+    out.sort(key=lambda b: (b.end_ts, b.symbol))
+    return out
+
+
+MT5_TIMEFRAMES = {"1h": 16385, "1d": 16408}  # ENUM_TIMEFRAMES
+MT5_SERVER_UTC_OFFSET_S = 2 * 3600  # most FX servers: UTC+2 in winter, +3 in summer (day ends at the New York close)
+
+
+async def fetch_warmup_mt5(app: AppConfig, cfg: StrategyConfig, symbols: tuple[str, ...], now: float,
+                           session: Mt5Session) -> list[Bar]:
+    """The last completed bars per symbol from the MetaTrader 5 terminal (read-only), oldest first, weekend bars dropped.
+    Server times are turned into UTC with a fixed 2 h offset, so summer bars end 1 h late: harmless for daily closes, and a
+    bar can never look finished early. Only symbols quoted in the account currency: converting years of another currency's
+    history at today's rate would distort it."""
+    interval = cfg.warmup_interval or cfg.interval
+    tf, step = MT5_TIMEFRAMES.get(interval), interval_s(interval)
+    if tf is None:
+        raise ValueError(f"MT5 warm-up supports {sorted(MT5_TIMEFRAMES)}, got {interval}")
+    foreign = [s for s in symbols if app.instruments[s].quote_ccy != app.base_currency]
+    if foreign:
+        raise ValueError(f"MT5 warm-up needs symbols quoted in {app.base_currency}, not {foreign}")
+    out: list[Bar] = []
+    for sym in symbols:
+        name = app.instruments[sym].venue_symbol
+
+        def copy(mod: Any, name: str = name) -> list[tuple[float, ...]]:
+            rates = mod.copy_rates_from_pos(name, tf, 0, cfg.warmup_bars + 1)
+            if rates is None:
+                raise ValueError(f"no {interval} history for {name}")
+            return [(float(r["time"]), *(float(r[k]) for k in ("open", "high", "low", "close"))) for r in rates]
+
+        for t, *ohlc in await session.run(copy, cfg.warmup_timeout_s):
+            start = t - MT5_SERVER_UTC_OFFSET_S
+            weekend = (int(t // 86400) + 3) % 7 >= 5  # server date; epoch day 0 = Thursday
+            if weekend or start + step > now or min(ohlc) <= 0:
+                continue
+            o, h, lo, c = (Decimal(repr(x)) for x in ohlc)
+            out.append(Bar(sym, start, start + step, o, h, lo, c))
     out.sort(key=lambda b: (b.end_ts, b.symbol))
     return out
 
@@ -89,11 +133,11 @@ class StrategySet:
 
     def __init__(self, app: AppConfig, executor: Submitter, ticks: TickSource,
                  positions: PositionSource, sink: Emitter, fx: FxRate, *,
-                 kline_client: BinanceKlineClient | None = None,
+                 kline_client: BinanceKlineClient | None = None, mt5: Mt5Session | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self.app, self._executor, self._ticks, self._positions = app, executor, ticks, positions
         self._sink, self._fx, self._clock = sink, fx, clock
-        self._kc = kline_client
+        self._kc, self._mt5 = kline_client, mt5
         self._http: httpx.AsyncClient | None = None
         self.items: list[LiveStrategy] = []
         for name, cfg in app.strategies.items():
@@ -134,8 +178,11 @@ class StrategySet:
             log.warning("strategy %s: replayed prices, skipping network warm-up", s.name)
             return
         try:
-            kc = self._kc or self._client(s.cfg)
-            bars = await fetch_warmup(self.app, s.cfg, s.host.symbols, self._fx, self._clock(), kc)
+            if self._mt5 is not None and all(self.app.instruments[x].venue == "mt5" for x in s.host.symbols):
+                bars = await fetch_warmup_mt5(self.app, s.cfg, s.host.symbols, self._clock(), self._mt5)
+            else:
+                kc = self._kc or self._client(s.cfg)
+                bars = await fetch_warmup(self.app, s.cfg, s.host.symbols, self._fx, self._clock(), kc)
             await s.host.warm_up(bars)
             log.warning("strategy %s warmed up on %d historical bars", s.name, len(bars))
         except Exception as e:  # noqa: BLE001

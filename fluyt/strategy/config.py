@@ -29,16 +29,19 @@ class StrategyConfig(BaseModel):
     max_consecutive_errors: int = Field(default=3, gt=0)  # then the strategy is stopped
     # Live warm-up: this many completed historical bars are fed to Strategy.warm_up before trading.
     # 0 = none (the strategy warms up on live bars). Fetched from warmup_url, which MUST be the
-    # same venue as the live price feed (testnet history for testnet prices).
+    # same venue as the live price feed (testnet history for testnet prices). MetaTrader 5 symbols
+    # read their history from the running terminal instead: no warmup_url.
     warmup_bars: int = Field(default=0, ge=0, le=1000)
+    warmup_interval: str | None = None  # bar size of the warm-up history (default: interval)
     warmup_url: str | None = None  # Binance REST base, e.g. https://testnet.binance.vision
     warmup_timeout_s: float = Field(default=10.0, gt=0)
     warmup_retries: int = Field(default=3, ge=0)
 
-    @field_validator("interval")
+    @field_validator("interval", "warmup_interval")
     @classmethod
-    def _interval(cls, v: str) -> str:
-        interval_s(v)
+    def _interval(cls, v: str | None) -> str | None:
+        if v is not None:
+            interval_s(v)
         return v
 
     @property

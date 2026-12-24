@@ -1,6 +1,6 @@
 # Forex, gold, oil and a stock index through ONE MetaTrader 5 account. Copy to config/fluyt.mt5.yaml:
-#   python -m fluyt check --config config/fluyt.mt5.yaml --broker mt5
-#   python -m fluyt run   --config config/fluyt.mt5.yaml --broker mt5      # MT5 DEMO account
+#   python -m fluyt --config config/fluyt.mt5.yaml check --broker mt5
+#   python -m fluyt --config config/fluyt.mt5.yaml run --broker mt5      # MT5 DEMO account
 # Needs Windows, `pip install -e .[mt5]`, and the MT5 terminal installed with the account added once
 # by hand. In the terminal switch on "Algo Trading". No secrets here. Env:
 #   paper: MT5_DEMO_LOGIN (account number), MT5_DEMO_PASSWORD, MT5_DEMO_SERVER (as shown at login)
@@ -51,6 +51,7 @@ risk:
   symbols:
     EURUSD: {asset_class: fx}
     GBPUSD: {asset_class: fx}
+    EURGBP: {asset_class: fx}
     USDJPY: {asset_class: fx}
     XAUUSD: {asset_class: commodity}
     XTIUSD: {asset_class: commodity, max_position_notional: 5000}
@@ -74,6 +75,7 @@ base_currency: USD   # must equal the MT5 account currency (checked at startup)
 instruments:
   EURUSD: {venue: mt5, venue_symbol: EURUSD, base_asset: EUR, quote_ccy: USD, hours: fx}
   GBPUSD: {venue: mt5, venue_symbol: GBPUSD, base_asset: GBP, quote_ccy: USD, hours: fx}
+  EURGBP: {venue: mt5, venue_symbol: EURGBP, base_asset: EUR, quote_ccy: GBP, hours: fx}
   USDJPY: {venue: mt5, venue_symbol: USDJPY, base_asset: USD, quote_ccy: JPY, hours: fx}
   XAUUSD: {venue: mt5, venue_symbol: XAUUSD, base_asset: XAU, quote_ccy: USD, hours: metals}
   # Oil and index CFDs also close for weekends like fx; their daily breaks (~1h) are not modelled,
@@ -92,6 +94,8 @@ feeds:
   fx:
     # JPY -> USD = 1 / mid(USDJPY) from the same terminal (never a fixed rate: see fluyt.fx example).
     JPY: {venue: mt5, venue_symbol: USDJPY, invert: true, expected_rate: 0.0066, max_deviation_pct: 25, max_age_s: 120}
+    # GBP -> USD = mid(GBPUSD), for EURGBP.
+    GBP: {venue: mt5, venue_symbol: GBPUSD, expected_rate: 1.30, max_deviation_pct: 25, max_age_s: 120}
   mt5:
     poll_interval_s: 0.25
     call_timeout_s: 2
@@ -114,4 +118,29 @@ mt5:
   history_lookback_days: 7
   startup_retries: 3
 
-strategies: {}
+strategies:
+  # Range trading on EUR/GBP daily closes: buy far below the 50-day average, sell far above it, exit at the average, with a
+  # stop. DEMO ONLY: it made a little in 2009-2026 but lost in 1999-2008, and no result is beyond luck (README, "Range
+  # trading"). Switches fib / reversal / trailing / take_profit_pct were all tested and did not help, so they stay off.
+  eurgbp_range:
+    spec: fluyt.strategies:RangeCombo
+    params:
+      symbol: EURGBP            # orders go out on this symbol only
+      legs: [EURUSD, GBPUSD]    # signal price = EURUSD / GBPUSD (EURGBP itself arrives converted to USD)
+      capital: "10000"          # sizing capital, USD. At 0.5% risk one trade risks ~50 USD.
+      risk_per_trade: 0.005
+      max_notional: "5000"
+      lot: "1000"               # 0.01 lot = 1,000 EUR. Under about 4,000-5,000 USD of capital it usually will not trade.
+      window: 50
+      entry_z: 2.0
+      stop_sd: 3.0
+      max_hold_days: 50
+      fib: false
+      reversal: false
+      trailing: false
+      take_profit_pct: null     # e.g. 0.0025 = close at +0.25% of capital
+      strategy_id: rng
+    enabled: false              # set true for the demo run
+    interval: 1h                # exits are checked hourly; the entry decision is made once a day at 20:00 UTC
+    warmup_bars: 300            # daily history read from the MT5 terminal at start
+    warmup_interval: 1d

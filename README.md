@@ -181,8 +181,8 @@ Separate config: `config/fluyt.fx.example.yaml` (EUR/USD, GBP/USD, AUD/USD, USD/
 ```bash
 cp config/fluyt.fx.example.yaml config/fluyt.fx.yaml
 export OANDA_PRACTICE_API_TOKEN=...  OANDA_PRACTICE_ACCOUNT_ID=...   # practice account (fxpractice)
-python -m fluyt check --config config/fluyt.fx.yaml --broker oanda
-python -m fluyt run   --config config/fluyt.fx.yaml --broker oanda --test-order EURUSD:buy:20 --round-trip --exit-after-test
+python -m fluyt --config config/fluyt.fx.yaml check --broker oanda
+python -m fluyt --config config/fluyt.fx.yaml run --broker oanda --test-order EURUSD:buy:20 --round-trip --exit-after-test
 python -m fluyt.backtest download --config config/fluyt.fx.yaml --symbols EURUSD --interval 1h --start 2025-01-01 --end 2025-12-31
 ```
 
@@ -233,8 +233,8 @@ pip install -e .[mt5]                       # Windows
 set MT5_DEMO_LOGIN=12345678                 # account number
 set MT5_DEMO_PASSWORD=...
 set MT5_DEMO_SERVER=Broker-Demo             # server name exactly as shown in the terminal
-python -m fluyt check --config config/fluyt.mt5.yaml --broker mt5
-python -m fluyt run   --config config/fluyt.mt5.yaml --broker mt5 --test-order EURUSD:buy:1000 --max-notional 1500 --round-trip --exit-after-test
+python -m fluyt --config config/fluyt.mt5.yaml check --broker mt5
+python -m fluyt --config config/fluyt.mt5.yaml run --broker mt5 --test-order EURUSD:buy:1000 --max-notional 1500 --round-trip --exit-after-test
 ```
 
 | env var | needed for |
@@ -413,7 +413,10 @@ config): `python -m fluyt.backtest run --strategy ma_btc --start ... --end ...`.
 Warm-up (`warmup_bars`, `warmup_url`): fetches that many completed klines at start so indicators
 are primed. `warmup_url` must be the same network as `feeds.binance.ws_url` (testnet history for
 testnet prices; startup refuses a mix). A failed warm-up alerts and the strategy warms up on live
-bars instead. Historical prices are converted at the current FX rate.
+bars instead. Historical prices are converted at the current FX rate. Strategies on MetaTrader 5
+symbols read their history from the terminal instead (no `warmup_url`; symbols must be quoted in the
+account currency). `warmup_interval` sets a different bar size for the history, e.g. `1d` for a
+strategy that runs on `1h` bars but works on daily closes.
 
 ### MA crossover (`fluyt/strategies/ma_crossover.py`) - pipeline test strategy
 
@@ -425,6 +428,31 @@ taken as Binance buy commission and rounds sells down to `lot_step`. Not meant t
 
 For a quick end-to-end testnet check set `interval: 1m` and `enabled: true`, then
 `python -m fluyt run --broker binance` (or `--broker sim`).
+
+### Range trading, EUR/GBP (`fluyt/strategies/range_combo.py`) - demo only
+
+`eurgbp_range` in `config/fluyt.mt5.example.yaml` (disabled). Once a day (20:00 UTC) it buys EUR/GBP when
+the close first drops more than 2 standard deviations below its 50-day average and sells when it rises that far
+above. It exits at the average, at a stop 3 standard deviations further out, or after 50 days, checked every
+hour. One position, never added to, 0.5% of `capital` at risk. Optional switches, all off: `fib` (enter only near
+a 38.2 / 50 / 61.8% level), `reversal` (wait until price has turned), `trailing` and `take_profit_pct`.
+
+Results on Fed daily rates, after spread and swaps, as average result per trade in % of the amount risked:
+
+| EUR/GBP | 1999-2008 | 2009-2017 | 2018-2026 |
+|---|---|---|---|
+| plain (127 trades) | -14% | +13% | +16% |
+| all four switches on (42 trades) | 0% | -8% | +6% |
+
+None of it is beyond luck, so it is for a demo account only. Compare every combination with
+`python research/fx_ideas/combo_report.py`.
+
+- `legs: [EURUSD, GBPUSD]` is needed live: EURGBP prices reach strategies converted to USD, which is not the pair's
+  own price. All three symbols must be in the config.
+- Exits are market orders sent by the bot. There is no stop order at the broker, so if the bot or the PC is off, nothing
+  closes the position.
+- 0.01 lot is 1,000 EUR. With 0.5% risk, `capital` under roughly 4,000-5,000 USD usually gives no trade.
+- Don't trade EURGBP by hand or with another strategy on the same account.
 
 ### Crypto trend ensemble (`fluyt/strategies/trend_ensemble.py`) - research candidate
 

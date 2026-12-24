@@ -196,7 +196,8 @@ async def run(app: AppConfig, args: argparse.Namespace, env: Mapping[str, str] |
     strategies: StrategySet | None = None
     if not getattr(args, "no_strategies", False) and any(s.enabled for s in app.strategies.values()):
         try:  # validates specs/params before anything connects
-            strategies = StrategySet(app, rt.executor, rt.feeds.book, rt.gate, rt.sink, rt.feeds.fx.rate)
+            strategies = StrategySet(app, rt.executor, rt.feeds.book, rt.gate, rt.sink, rt.feeds.fx.rate,
+                                     mt5=rt.feeds.mt5_session)
         except ValueError as e:
             raise StartupError(f"strategies: {e}") from None
     stop = asyncio.Event()

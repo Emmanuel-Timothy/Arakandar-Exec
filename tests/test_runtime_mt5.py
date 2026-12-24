@@ -3,6 +3,7 @@ feed -> price book -> risk gate -> executor -> MT5 adapter, all against the in-m
 from __future__ import annotations
 
 import asyncio
+import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from fluyt.manual import ManualOrderSpec, place_test_order
 from fluyt.models import Side
 from fluyt.monitoring import LogAlertSink
 from fluyt.runtime import BrokerKind, Runtime, StartupError, preflight, quote_pnl_symbols
+from fluyt.strategy import Bar
+from fluyt.strategy.live import StrategySet
 from tests.brokers.fake_mt5 import ENV, LOGIN, PASSWORD, FakeMt5
 
 CFG = Path(__file__).resolve().parents[1] / "config" / "fluyt.mt5.example.yaml"
@@ -36,7 +39,7 @@ def mt5_app(tmp: Path, **over: Any) -> AppConfig:
 def test_preflight_and_env(tmp_path):
     app = mt5_app(tmp_path)
     preflight(app, BrokerKind.MT5, confirm_live=False)
-    assert quote_pnl_symbols(app) == ["USDJPY"]  # mt5 fills carry quote prices
+    assert quote_pnl_symbols(app) == ["EURGBP", "USDJPY"]  # mt5 fills carry quote prices
     with pytest.raises(StartupError, match="--broker oanda"):
         preflight(app, BrokerKind.OANDA, confirm_live=False)
     with pytest.raises(StartupError, match="`mt5:` section"):
@@ -117,3 +120,41 @@ def test_hedging_account_refused_at_start(tmp_path):
                  alert_sinks=[LogAlertSink()], mt5_module=fake)
     with pytest.raises(RuntimeError, match="HEDGING"):
         _run(rt, lambda: asyncio.sleep(0))
+
+
+def test_eurgbp_range_trade_end_to_end(tmp_path):
+    """The example config's eurgbp_range: MT5 history -> warm-up -> signal from the EURUSD/GBPUSD legs -> risk gate -> executor ->
+    an EURGBP deal on the (fake) terminal, then the exit at the mean."""
+    fake, now = FakeMt5(), time.time()
+    today = int(now // 86400) * 86400
+
+    def history(name: str, tf: int, start: int, count: int) -> list[dict[str, float]]:
+        px = [{"EURUSD": 1.1050 + (0.0010 if i % 2 else -0.0010), "GBPUSD": 1.3000}[name] for i in range(count)]
+        return [{"time": today - (count - i) * 86400, "open": p, "high": p, "low": p, "close": p} for i, p in enumerate(px)]
+
+    fake.copy_rates_from_pos = history  # type: ignore[attr-defined]
+    raw = yaml.safe_load(CFG.read_text())["strategies"]
+    raw["eurgbp_range"] |= {"enabled": True, "host_mode": "inline"}
+    rt = Runtime(mt5_app(tmp_path, strategies=raw), BrokerKind.MT5, env=ENV, alert_sinks=[LogAlertSink()], mt5_module=fake)
+    ss = StrategySet(rt.app, rt.executor, rt.feeds.book, rt.gate, rt.sink, rt.feeds.fx.rate, mt5=rt.feeds.mt5_session)
+
+    async def day(eurusd: str) -> None:
+        t = time.time()
+        for s, p in (("EURUSD", eurusd), ("GBPUSD", "1.3000")):
+            await ss.items[0].runner.handle_bar(Bar(s, t - 86400, t, *[Decimal(p)] * 4))  # type: ignore[union-attr]
+
+    async def body():
+        assert await rt.wait_for_price("EURGBP", 5)
+        await ss.start()
+        try:
+            await day("1.0990")
+            opened = dict(fake.net)
+            await day("1.1060")
+            return opened, [(r.status, r.reason) for r in ss.items[0].runner.reports]  # type: ignore[union-attr]
+        finally:
+            await ss.close()
+
+    opened, reports = _run(rt, body)
+    assert opened["EURGBP"] > 0 and set(opened) == {"EURGBP"}, reports
+    assert [s for s, _ in reports] == [ExecStatus.FILLED] * 2, reports
+    assert fake.net["EURGBP"] == 0 and not rt.kill.is_tripped

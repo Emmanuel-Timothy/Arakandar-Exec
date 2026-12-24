@@ -11,7 +11,7 @@ from fluyt.backtest.data import Kline
 from fluyt.execution.executor import ExecStatus, ExecutionReport
 from fluyt.models import Order
 from fluyt.strategy.config import StrategyConfig
-from fluyt.strategy.live import StrategySet, check_warmup_venue, fetch_warmup
+from fluyt.strategy.live import StrategySet, check_warmup_venue, fetch_warmup, fetch_warmup_mt5
 from tests.fixtures.config import T0, app_config, bars
 
 D = Decimal
@@ -196,3 +196,54 @@ def test_bad_strategy_refused_at_build() -> None:
     app = app_config(strategies={"x": scfg(enabled=True, params={"fast": 5, "slow": 2})})
     with pytest.raises(ValueError, match="params"):
         StrategySet(app, FakeExec(), FakeTicks(), FakePositions(), Sink(), lambda c: D(1))  # type: ignore[arg-type]
+
+
+# ---- MetaTrader 5 warm-up -------------------------------------------------------------------
+class FakeHistory:
+    def __init__(self, rates: Any) -> None:
+        self.rates, self.calls = rates, []  # type: ignore[var-annotated]
+
+    async def run(self, fn: Any, timeout: float) -> Any:
+        return fn(self)
+
+    def copy_rates_from_pos(self, *a: Any) -> Any:
+        self.calls.append(a)
+        return self.rates
+
+
+def mt5_warm_app(**cfg: Any) -> Any:
+    ins = {s: {"venue": "mt5", "venue_symbol": s, "base_asset": s[:3], "quote_ccy": s[3:], "hours": "fx"} for s in ("EURUSD", "GBPUSD", "EURGBP")}
+    return app_config(risk={"symbols": {s: {"asset_class": "fx"} for s in ins}}, instruments=ins, feeds={"fx": {"GBP": {"fixed_rate": 1.3}}},
+                      strategies={"r": {"spec": "fluyt.strategies:RangeCombo", "params": {"legs": ["EURUSD", "GBPUSD"], "window": 5}, "enabled": True,
+                                        "host_mode": "inline", "warmup_bars": 10, "warmup_interval": "1d", **cfg}})
+
+
+async def test_mt5_warmup_completed_weekday_bars_only() -> None:
+    day = 86400
+    # server dates: T0 = Thu 2026-01-01; Fri, Sat (dropped), Mon, Tue (still forming)
+    h = FakeHistory([{"time": T0 + i * day, "open": 1.1, "high": 1.2, "low": 1.0, "close": round(1.1 + i / 100, 5)} for i in (0, 1, 2, 4, 5)])
+    app = mt5_warm_app()
+    now = T0 + 5 * day + 3600
+    out = await fetch_warmup_mt5(app, app.strategies["r"], ("EURUSD", "GBPUSD"), now, h)  # type: ignore[arg-type]
+    assert [float(b.close) for b in out if b.symbol == "EURUSD"] == [1.1, 1.11, 1.14] and len(out) == 6
+    assert all(b.end_ts <= now for b in out) and h.calls[0] == ("EURUSD", 16408, 0, 11)
+    with pytest.raises(ValueError, match="quoted in USD"):
+        await fetch_warmup_mt5(app, app.strategies["r"], ("EURGBP",), now, h)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="no 1d history"):
+        await fetch_warmup_mt5(app, app.strategies["r"], ("EURUSD",), now, FakeHistory(None))  # type: ignore[arg-type]
+
+
+async def test_strategy_set_primes_range_strategy_from_mt5() -> None:
+    h, sink = FakeHistory([{"time": T0 - i * 86400, "open": 1.1, "high": 1.2, "low": 1.0, "close": 1.1} for i in range(12, 1, -1)]), Sink()
+    ss = StrategySet(mt5_warm_app(), FakeExec(), FakeTicks(), FakePositions(), sink, lambda c: D(1), mt5=h, clock=lambda: T0)  # type: ignore[arg-type]
+    await ss.start()
+    try:
+        assert [e for e, _ in sink.events] == ["strategy_started"]
+        assert len(ss.items[0].host._inline._closes) == 6  # type: ignore[union-attr]  # window + 1
+    finally:
+        await ss.close()
+
+
+def test_leg_must_be_an_instrument() -> None:
+    with pytest.raises(ValueError, match="leg 'XXXUSD'"):
+        mt5_warm_app(params={"legs": ["EURUSD", "XXXUSD"]})
